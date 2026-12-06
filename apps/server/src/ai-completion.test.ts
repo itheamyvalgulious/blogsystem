@@ -717,8 +717,8 @@ test("OpenCode Go Browser OAuth 2.0 distinguishes Personal vs Go Subscription wo
       assert.equal(seenInferenceHeaders[0]["User-Agent"], OPENCODE_USER_AGENT);
       assert.match(seenInferenceHeaders[0]["x-opencode-session"], /^blog-system-/);
       assert.equal(seenInferenceHeaders[0]["x-org-id"], "org_go_team");
-      assert.equal(seenInferenceBodies[0].reasoning_effort, "low");
-      assert.equal("stop" in seenInferenceBodies[0], false);
+      assert.equal(seenInferenceBodies[0].reasoning_effort, "none");
+      assert.equal("stop" in seenInferenceBodies[0], true);
       assert.equal("temperature" in seenInferenceBodies[0], false);
 
       // 4. Paragraph proofread refreshes expired token (401 -> refresh -> 200) and sends `reasoning_effort: "max"`!
