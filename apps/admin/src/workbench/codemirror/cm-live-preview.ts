@@ -1403,19 +1403,19 @@ export function resolveInlineMathBandAnchor(
   doc: Text,
   formulaTo: number,
   measuredWrapEnd: number,
-  lineFormulas?: ReadonlyArray<{ from: number; to: number }>
+  replacedRanges?: ReadonlyArray<{ from: number; to: number }>
 ): InlineMathBandAnchor {
   const line = doc.lineAt(formulaTo);
-  if (/^[ \t]*$/.test(doc.sliceString(formulaTo, line.to))) {
-    return { anchor: formulaTo, side: 1 };
-  }
-  let safeWrapEnd = Math.max(formulaTo, Math.min(measuredWrapEnd, line.to));
-  if (lineFormulas) {
-    for (const other of lineFormulas) {
-      if (other.from < safeWrapEnd && safeWrapEnd < other.to) {
-        safeWrapEnd = Math.min(other.to, line.to);
+  let safeWrapEnd = Math.max(line.from, Math.min(measuredWrapEnd, line.to));
+  if (replacedRanges) {
+    for (const replaced of replacedRanges) {
+      if (replaced.from < safeWrapEnd && safeWrapEnd < replaced.to) {
+        safeWrapEnd = replaced.from;
       }
     }
+  }
+  if (safeWrapEnd >= formulaTo && /^[ \t]*$/.test(doc.sliceString(formulaTo, line.to))) {
+    return { anchor: formulaTo, side: 1 };
   }
   return { anchor: safeWrapEnd, side: -1 };
 }
@@ -1510,6 +1510,13 @@ export const livePreviewInlineMathVisualTopsField = StateField.define<ReadonlyMa
       if (effect.is(setInlineMathVisualTops)) {
         return effect.value;
       }
+    }
+    if (tr.docChanged && value.size > 0) {
+      const mapped = new Map<number, number>();
+      for (const [from, top] of value) {
+        mapped.set(tr.changes.mapPos(from, 1), top);
+      }
+      return mapped;
     }
     return value;
   }
@@ -1638,15 +1645,15 @@ const inlineMathVisualMeasurePlugin = ViewPlugin.fromClass(
               // with no band or a late (line-end) anchor every row in
               // between is uncontaminated, so it self-corrects.
               const line = state.doc.lineAt(formula.from);
-              const endProbePos = Math.max(formula.from, formula.to - 1);
-              const endCoords = view.coordsAtPos(endProbePos) ?? coords;
-              const rawWrapEnd = findVisualRowWrapEnd(
-                endProbePos,
-                line.to,
-                endCoords.top,
-                (pos) => view.coordsAtPos(pos)?.top ?? null
+              wrapEnds.set(
+                formula.from,
+                findVisualRowWrapEnd(
+                  formula.from,
+                  line.to,
+                  coords.top,
+                  (pos) => view.coordsAtPos(pos)?.top ?? null
+                )
               );
-              wrapEnds.set(formula.from, Math.max(formula.to, rawWrapEnd));
             }
           }
           return { tops, wrapEnds };
@@ -1891,6 +1898,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
   // line, without fragmenting single-line multi-formula paragraphs into
   // per-formula bands.
   const bandFormulas: LivePreviewInlineMathFormula[] = [];
+  const replacedFormulaRanges: Array<{ from: number; to: number }> = [];
   for (const range of scan.ranges) {
     if (range.kind !== "inlineMath") {
       continue;
@@ -1903,6 +1911,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
           widget: createInlineMathReplaceWidget(replaceKey, formula.tex, formula.from + 1)
         }).range(range.from, range.to)
       );
+      replacedFormulaRanges.push({ from: range.from, to: range.to });
       continue;
     }
     // Neutralization mark (see .cm-lp-math in styles.css): the lezer
@@ -1989,10 +1998,10 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
       continue;
     }
     const line = state.doc.lineAt(lastFormula.to);
-    let effectiveWrapEnd = Math.max(lastFormula.to, Math.min(wrapEnd, line.to));
-    for (const candidate of bandFormulas) {
-      if (candidate.from < effectiveWrapEnd && effectiveWrapEnd < candidate.to) {
-        effectiveWrapEnd = Math.min(candidate.to, line.to);
+    let effectiveWrapEnd = Math.max(line.from, Math.min(wrapEnd, line.to));
+    for (const replaced of replacedFormulaRanges) {
+      if (replaced.from < effectiveWrapEnd && effectiveWrapEnd < replaced.to) {
+        effectiveWrapEnd = replaced.from;
       }
     }
     if (effectiveWrapEnd >= line.to) {
@@ -2014,7 +2023,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
       state.doc,
       lastFormula.to,
       effectiveWrapEnd,
-      bandFormulas
+      replacedFormulaRanges
     );
     decorations.push(
       Decoration.widget({

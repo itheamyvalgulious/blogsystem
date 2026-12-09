@@ -449,6 +449,7 @@ export class InlineMathRowWidget extends WidgetType {
         }
         return {
           rowLeft: row.getBoundingClientRect().left,
+          rowWidth: row.clientWidth,
           ideals: formulas.map((formula) => view.coordsAtPos(formula.from + 1)?.left ?? null),
           widths: items.map((item) => item.offsetWidth)
         };
@@ -457,10 +458,18 @@ export class InlineMathRowWidget extends WidgetType {
         if (!measured) {
           return;
         }
-        const boxes = formulas.map((formula, index) => ({
-          idealLeft: Math.max(0, (measured.ideals[index] ?? measured.rowLeft) - measured.rowLeft),
-          width: measured.widths[index] || Math.max(24, formula.tex.length * 8)
-        }));
+        const boxes = formulas.map((formula, index) => {
+          const width = measured.widths[index] || Math.max(24, formula.tex.length * 8);
+          const rawIdeal = Math.max(
+            0,
+            (measured.ideals[index] ?? measured.rowLeft) - measured.rowLeft
+          );
+          const idealLeft =
+            measured.rowWidth > 0
+              ? Math.min(rawIdeal, Math.max(0, measured.rowWidth - width))
+              : rawIdeal;
+          return { idealLeft, width };
+        });
         const lefts = computeInlineMathFormulaLayout(boxes);
         // In-flow x alignment via margin-left (never affects row height):
         // walk the flow, setting each box's margin so its left edge lands on

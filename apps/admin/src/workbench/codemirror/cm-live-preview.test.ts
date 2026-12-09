@@ -42,6 +42,7 @@ import {
   isInsideMathRange,
   intersectsMultiLineMathRange,
   livePreviewDecorationsField,
+  livePreviewInlineMathVisualTopsField,
   livePreviewInlineMathWrapEndsField,
   refreshLivePreview,
   reportLivePreviewFloatMode,
@@ -1749,35 +1750,119 @@ test("inline math row widget key changes when inner formula shifts within consta
   }
 });
 
-// --- Bug 3.1 regressions: mid-formula wrap anchors & IME composition safety ---
+// --- Multi-row soft-wrap interleaving & IME composition safety regressions ---
 
-test("resolveInlineMathBandAnchor never anchors inside a formula right after opening $", () => {
-  const doc = EditorState.create({ doc: "前缀文本 $x_1 + x_2$ 后续文本\n" }).doc;
-  // Formula spans [5, 16]; if a soft-wrap occurred right after opening `$` (pos 6),
-  // the band anchor MUST clamp to >= formulaTo (16) and never split `$` from `x_1 + x_2$`.
-  assert.deepEqual(resolveInlineMathBandAnchor(doc, 16, 6), { anchor: 16, side: -1 });
-
-  // Nor may a preceding formula's band split a second formula `$y_1 + y_2$` on the same line:
-  const twoDoc = EditorState.create({ doc: "a $x$ mid $y_1+y_2$ tail\n" }).doc;
-  assert.deepEqual(
-    resolveInlineMathBandAnchor(twoDoc, 5, 11, [
-      { from: 2, to: 5 },
-      { from: 10, to: 19 }
-    ]),
-    { anchor: 19, side: -1 }
-  );
-});
-
-test("livePreviewDecorationsField clamps stale mid-formula wrapEnds outside the formula", () => {
+test("multi-row wrapped paragraph keeps each row band at its natural wrapEnd when formulas cross wrap boundaries", () => {
   setReadingMode("write");
   try {
+    // Formula 1: [6, 23] ("$a_1 + a_2 + a_3$"), soft-wraps mid-formula at 15.
+    // Formula 2: [30, 47] ("$b_1 + b_2 + b_3$"), soft-wraps mid-formula at 39.
+    const docText = "第一行文字 $a_1 + a_2 + a_3$ 第二行文字 $b_1 + b_2 + b_3$ 第三行结尾\n";
     let state = EditorState.create({
-      doc: "前缀 $x_1 + x_2$ 后缀\n",
+      doc: docText,
       extensions: [cmLivePreview]
     });
-    // Formula is [3, 14]; pass a wrapEnd of 4 (immediately after opening `$`).
-    state = state.update({ effects: setInlineMathWrapEnds.of(new Map([[3, 4]])) }).state;
-    assert.deepEqual(inlineMathBandSpecs(state), [{ from: 14, to: 14, side: -1 }]);
+    state = state.update({
+      effects: [
+        setInlineMathVisualTops.of(
+          new Map([
+            [6, 10],
+            [30, 68]
+          ])
+        ),
+        setInlineMathWrapEnds.of(
+          new Map([
+            [6, 15],
+            [30, 39]
+          ])
+        )
+      ]
+    }).state;
+    assert.deepEqual(inlineMathBandSpecs(state), [
+      { from: 15, to: 15, side: -1 },
+      { from: 39, to: 39, side: -1 }
+    ]);
+  } finally {
+    setReadingMode("read");
+  }
+});
+
+test("resolveInlineMathBandAnchor preserves wrapped row anchor when a trailing long formula wraps", () => {
+  // Formula spans [8, 31], followed only by spaces [31, 34].
+  const doc = EditorState.create({ doc: "前缀长文本内容 $x_1 + x_2 + x_3 + x_4$   \n" }).doc;
+  // When the formula started on row 1 and wrapped onto row 2 at offset 20 (< formulaTo 31),
+  // the band must anchor after row 1 (offset 20, side -1), not jump to formulaTo (31) on row 2.
+  assert.deepEqual(resolveInlineMathBandAnchor(doc, 31, 20), { anchor: 20, side: -1 });
+  // When unwrapped (measuredWrapEnd >= formulaTo), trailing-whitespace rule anchors at formulaTo (side 1).
+  assert.deepEqual(resolveInlineMathBandAnchor(doc, 31, 34), { anchor: 31, side: 1 });
+});
+
+test("reading mode snaps wrapEnd out of a collapsed Decoration.replace formula range", () => {
+  setReadingMode("read");
+  try {
+    // Formula 1: [3, 10] ("$a + b$"), Formula 2: [19, 36] ("$c_1 + c_2 + c_3$").
+    // Cursor at 4 expands Formula 1 while Formula 2 remains collapsed via Decoration.replace.
+    let state = EditorState.create({
+      doc: "前缀 $a + b$ 中间长文本内容 $c_1 + c_2 + c_3$ 尾部\n",
+      selection: { anchor: 4 },
+      extensions: [cmLivePreview]
+    });
+    state = state.update({
+      effects: [
+        setInlineMathVisualTops.of(new Map([[3, 10]])),
+        setInlineMathWrapEnds.of(new Map([[3, 25]]))
+      ]
+    }).state;
+    // wrapEnd 25 falls strictly inside collapsed [19, 36], so it snaps to 19 (side -1).
+    assert.deepEqual(inlineMathBandSpecs(state), [{ from: 19, to: 19, side: -1 }]);
+  } finally {
+    setReadingMode("read");
+  }
+});
+
+test("livePreviewInlineMathVisualTopsField maps offsets on docChanged so multi-row bands stay split", () => {
+  setReadingMode("write");
+  try {
+    // Formula 1: [3, 6] ("$x$"), Formula 2: [14, 17] ("$y$"), line.to = 21.
+    let state = EditorState.create({
+      doc: "行一 $x$ 中间折行文本 $y$ 行二尾\n",
+      extensions: [cmLivePreview]
+    });
+    state = state.update({
+      effects: [
+        setInlineMathVisualTops.of(
+          new Map([
+            [3, 10],
+            [14, 68]
+          ])
+        ),
+        setInlineMathWrapEnds.of(
+          new Map([
+            [3, 12],
+            [14, 21]
+          ])
+        )
+      ]
+    }).state;
+    assert.deepEqual(inlineMathBandSpecs(state), [
+      { from: 12, to: 12, side: -1 },
+      { from: 21, to: 21, side: 1 }
+    ]);
+
+    // Insert 2 chars at line start: visualTops keys [3, 14] map to [5, 16],
+    // keeping the two visual rows split before the next async measurement pass.
+    state = state.update({ changes: { from: 0, insert: "新增" } }).state;
+    assert.deepEqual(
+      state.field(livePreviewInlineMathVisualTopsField),
+      new Map([
+        [5, 10],
+        [16, 68]
+      ])
+    );
+    assert.deepEqual(inlineMathBandSpecs(state), [
+      { from: 14, to: 14, side: -1 },
+      { from: 23, to: 23, side: 1 }
+    ]);
   } finally {
     setReadingMode("read");
   }
