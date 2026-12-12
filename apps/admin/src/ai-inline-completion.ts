@@ -35,6 +35,7 @@ export interface AiCompletionRequestInput {
   prefix: string;
   suffix: string;
   language: "markdown" | "latex";
+  singleLine?: boolean;
 }
 
 export interface AiProofreadRequestInput {
@@ -178,6 +179,37 @@ export function getAiCompletionLimits(): AiCompletionLimits {
   return cachedStatus?.limits ?? DEFAULT_LIMITS;
 }
 
+export const KV_CACHE_BLOCK_CHARS = 128;
+
+/**
+ * Determines whether the current caret position warrants a fast single-line
+ * completion (stopping at `\n`) vs. a multi-line block completion (blank lines,
+ * block openers `$$` / ``` ```, or unclosed `\begin{env}` environments).
+ */
+export function detectSingleLineCompletionContext(
+  linePrefix: string,
+  suffix: string,
+  language: "markdown" | "latex"
+): boolean {
+  const trimmedLine = linePrefix.trim();
+  if (trimmedLine.length === 0) {
+    return false;
+  }
+  if (/^(?:\$\$|```|~~~)/.test(trimmedLine)) {
+    return false;
+  }
+  if (/^(?:[-*+]|\d+\.)\s*$/.test(trimmedLine)) {
+    return false;
+  }
+  if (language === "latex") {
+    const beginMatch = /\\begin\{([a-zA-Z*]+)\}(?![\s\S]*\\end\{\1\})/.exec(linePrefix);
+    if (beginMatch && !suffix.includes(`\\end{${beginMatch[1]}}`)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function buildAiCompletionRequestInput(
   fullText: string,
   offset: number,
@@ -185,13 +217,48 @@ export function buildAiCompletionRequestInput(
   column: number
 ): AiCompletionRequestInput {
   const limits = getAiCompletionLimits();
-  const prefixStartOffset = Math.max(0, offset - limits.inlinePrefixChars);
-  const suffixEndOffset = Math.min(fullText.length, offset + limits.inlineSuffixChars);
+  // Quantize window boundaries to 128-char blocks so consecutive forward
+  // keystrokes share an identical token prefix and hit upstream LLM KV caches.
+  const rawPrefixStart = Math.max(0, offset - limits.inlinePrefixChars);
+  const prefixStartOffset =
+    rawPrefixStart === 0
+      ? 0
+      : Math.floor(rawPrefixStart / KV_CACHE_BLOCK_CHARS) * KV_CACHE_BLOCK_CHARS;
+
+  const rawSuffixEnd = Math.min(fullText.length, offset + Math.max(0, limits.inlineSuffixChars));
+  const suffixEndOffset =
+    limits.inlineSuffixChars <= 0 || rawSuffixEnd >= fullText.length
+      ? rawSuffixEnd
+      : Math.min(
+          fullText.length,
+          Math.ceil(rawSuffixEnd / KV_CACHE_BLOCK_CHARS) * KV_CACHE_BLOCK_CHARS
+        );
+
+  const lineStart = fullText.lastIndexOf("\n", Math.max(0, offset - 1)) + 1;
+  const linePrefix = fullText.slice(lineStart, offset);
+  const suffix = fullText.slice(offset, suffixEndOffset);
+  const language = getSnippetLanguageFromMathPairs(getCachedMathPairs(), lineNumber, column);
+
   return {
     prefix: fullText.slice(prefixStartOffset, offset),
-    suffix: fullText.slice(offset, suffixEndOffset),
-    language: getSnippetLanguageFromMathPairs(getCachedMathPairs(), lineNumber, column)
+    suffix,
+    language,
+    singleLine: detectSingleLineCompletionContext(linePrefix, suffix, language)
   };
+}
+
+let lastInlineTypingAt = 0;
+let activeInlineStreamCount = 0;
+
+export function noteAiInlineTypingActivity(): void {
+  lastInlineTypingAt = Date.now();
+}
+
+export function isAiInlineForegroundBusy(typingCooldownMs = 650): boolean {
+  if (activeInlineStreamCount > 0) {
+    return true;
+  }
+  return lastInlineTypingAt > 0 && Date.now() - lastInlineTypingAt < typingCooldownMs;
 }
 
 /**
@@ -202,6 +269,7 @@ export async function requestAiCompletionText(
   input: AiCompletionRequestInput,
   signal?: AbortSignal
 ): Promise<string | null> {
+  activeInlineStreamCount += 1;
   try {
     const { completion } = await api.requestAiInlineCompletion(input, { signal });
     return completion.length > 0 ? completion : null;
@@ -211,6 +279,27 @@ export async function requestAiCompletionText(
     }
     console.debug("AI inline completion request failed.", error);
     return null;
+  } finally {
+    activeInlineStreamCount = Math.max(0, activeInlineStreamCount - 1);
+  }
+}
+
+export async function streamAiCompletionText(
+  input: AiCompletionRequestInput,
+  options?: { signal?: AbortSignal; onUpdate?: (text: string) => void }
+): Promise<string | null> {
+  activeInlineStreamCount += 1;
+  try {
+    const { completion } = await api.streamAiInlineCompletion(input, options);
+    return completion.length > 0 ? completion : null;
+  } catch (error) {
+    if (options?.signal?.aborted) {
+      return null;
+    }
+    console.debug("AI inline completion stream failed.", error);
+    return null;
+  } finally {
+    activeInlineStreamCount = Math.max(0, activeInlineStreamCount - 1);
   }
 }
 

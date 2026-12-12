@@ -60,6 +60,7 @@ export interface AiInlineCompletionInput {
   prefix: string;
   suffix: string;
   language: "markdown" | "latex";
+  singleLine?: boolean;
 }
 
 export interface AiInlineCompletionResult {
@@ -205,8 +206,21 @@ function validateAndNormalizeAiConfig(raw: unknown): AiCompletionConfig {
     );
   }
 
-  if (raw.maxTokens !== undefined && typeof raw.maxTokens !== "number") {
-    throw new ConfigValidationError('AI completion config requires "maxTokens" to be a number when provided.');
+  const numericLimitKeys = [
+    "maxTokens",
+    "proofreadMaxTokens",
+    "inlinePrefixChars",
+    "inlineSuffixChars",
+    "inlineDebounceMs",
+    "proofreadContextChars",
+    "proofreadMaxParagraphChars",
+    "proofreadIdleDebounceMs",
+    "proofreadExitDebounceMs"
+  ] as const;
+  for (const key of numericLimitKeys) {
+    if (raw[key] !== undefined && (typeof raw[key] !== "number" || !Number.isFinite(raw[key]))) {
+      throw new ConfigValidationError(`AI completion config requires "${key}" to be a finite number when provided.`);
+    }
   }
 
   if (raw.completionThinkingLevel !== undefined && !isAiThinkingLevel(raw.completionThinkingLevel)) {
@@ -255,8 +269,32 @@ function validateAndNormalizeAiConfig(raw: unknown): AiCompletionConfig {
   if (raw.acpArgs !== undefined) {
     normalized.acpArgs = [...raw.acpArgs];
   }
-  if (raw.maxTokens !== undefined) {
+  if (typeof raw.maxTokens === "number") {
     normalized.maxTokens = raw.maxTokens;
+  }
+  if (typeof raw.proofreadMaxTokens === "number") {
+    normalized.proofreadMaxTokens = raw.proofreadMaxTokens;
+  }
+  if (typeof raw.inlinePrefixChars === "number") {
+    normalized.inlinePrefixChars = raw.inlinePrefixChars;
+  }
+  if (typeof raw.inlineSuffixChars === "number") {
+    normalized.inlineSuffixChars = raw.inlineSuffixChars;
+  }
+  if (typeof raw.inlineDebounceMs === "number") {
+    normalized.inlineDebounceMs = raw.inlineDebounceMs;
+  }
+  if (typeof raw.proofreadContextChars === "number") {
+    normalized.proofreadContextChars = raw.proofreadContextChars;
+  }
+  if (typeof raw.proofreadMaxParagraphChars === "number") {
+    normalized.proofreadMaxParagraphChars = raw.proofreadMaxParagraphChars;
+  }
+  if (typeof raw.proofreadIdleDebounceMs === "number") {
+    normalized.proofreadIdleDebounceMs = raw.proofreadIdleDebounceMs;
+  }
+  if (typeof raw.proofreadExitDebounceMs === "number") {
+    normalized.proofreadExitDebounceMs = raw.proofreadExitDebounceMs;
   }
   if (raw.completionThinkingLevel !== undefined) {
     normalized.completionThinkingLevel = raw.completionThinkingLevel;
@@ -268,28 +306,49 @@ function validateAndNormalizeAiConfig(raw: unknown): AiCompletionConfig {
   return normalized;
 }
 
+const aiConfigCacheByPath = new Map<
+  string,
+  { mtimeMs: number; payload: AiCompletionConfigPayload }
+>();
+const PROOFREAD_CACHE_LIMIT = 128;
+const proofreadResultCache = new Map<string, AiProofreadIssue[]>();
+
 async function readAiCompletionConfig(configRoot: string): Promise<AiCompletionConfigPayload> {
   const configPath = path.join(configRoot, AI_COMPLETION_CONFIG_FILE);
-  let raw: string;
-
+  let mtimeMs = -1;
   try {
-    raw = await fs.readFile(configPath, "utf8");
+    const stat = await fs.stat(configPath);
+    mtimeMs = stat.mtimeMs;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      const cachedMissing = aiConfigCacheByPath.get(configPath);
+      if (cachedMissing && cachedMissing.mtimeMs === -1) {
+        return cachedMissing.payload;
+      }
       const value = validateAndNormalizeAiConfig({ ...DEFAULT_AI_COMPLETION_CONFIG });
-      return {
+      const payload: AiCompletionConfigPayload = {
         raw: `${JSON.stringify(value, null, 2)}\n`,
         value
       };
+      aiConfigCacheByPath.set(configPath, { mtimeMs: -1, payload });
+      return payload;
     }
     throw error;
   }
 
+  const cached = aiConfigCacheByPath.get(configPath);
+  if (cached && cached.mtimeMs === mtimeMs) {
+    return cached.payload;
+  }
+
+  const raw = await fs.readFile(configPath, "utf8");
   const value = validateAndNormalizeAiConfig(JSON.parse(raw));
-  return {
+  const payload: AiCompletionConfigPayload = {
     raw: `${JSON.stringify(value, null, 2)}\n`,
     value
   };
+  aiConfigCacheByPath.set(configPath, { mtimeMs, payload });
+  return payload;
 }
 
 export async function loadAiCompletionConfig(configRoot: string): Promise<AiCompletionConfigPayload> {
@@ -303,11 +362,19 @@ export async function saveAiCompletionConfig(configRoot: string, raw: string): P
 
   await fs.mkdir(path.dirname(configPath), { recursive: true });
   await fs.writeFile(configPath, normalizedRaw, "utf8");
-
-  return {
+  const payload: AiCompletionConfigPayload = {
     raw: normalizedRaw,
     value
   };
+  const stat = await fs.stat(configPath).catch(() => null);
+  if (stat) {
+    aiConfigCacheByPath.set(configPath, { mtimeMs: stat.mtimeMs, payload });
+  } else {
+    aiConfigCacheByPath.delete(configPath);
+  }
+  proofreadResultCache.clear();
+
+  return payload;
 }
 
 function firstNonEmptyEnv(...values: Array<string | undefined>) {
@@ -443,17 +510,29 @@ interface PromptPair {
   maxTokensOverride?: number;
 }
 
-function buildAiCompletionPrompt(input: AiInlineCompletionInput): PromptPair {
+function buildAiCompletionPrompt(
+  input: AiInlineCompletionInput,
+  configuredMaxTokens?: number
+): PromptPair {
   const languageHint =
     input.language === "latex"
       ? "当前处于 LaTeX 数学环境。"
       : "当前处于 Markdown 正文。";
 
+  // Place stable <suffix> ahead of growing <prefix> so consecutive forward
+  // keystrokes share an identical leading token prefix and hit upstream LLM
+  // KV prefix caches (OpenAI, OpenCode Go, Anthropic, Gemini).
   return {
     system:
-      "你是 Markdown+LaTeX 编辑器行内补全引擎。仅输出要插入到 <cursor/> 处的简短续写（优先补全当前半句、句子或当前 LaTeX 表达式/环境配对，通常 5~40 字），禁止解释、禁止代码围栏、禁止重复已有前后文。",
-    user: `${languageHint}\n<prefix>${input.prefix}</prefix><cursor/><suffix>${input.suffix}</suffix>`,
-    stopSequences: ["\n\n"]
+      "你是 Markdown+LaTeX 编辑器行内补全引擎。仅输出要插入到 <cursor/> 处的简短续写（优先补全当前半句、句子或当前 LaTeX 表达式/环境配对，通常 5~32 字），禁止解释、禁止代码围栏、禁止重复已有前后文。",
+    user: `${languageHint}\n<suffix>${input.suffix}</suffix>\n<prefix>${input.prefix}</prefix><cursor/>`,
+    stopSequences: input.singleLine ? ["\n"] : ["\n\n"],
+    ...(input.singleLine
+      ? {
+          maxTokensOverride:
+            configuredMaxTokens !== undefined ? Math.min(configuredMaxTokens, 64) : 64
+        }
+      : {})
   };
 }
 
@@ -475,7 +554,7 @@ function buildAiProofreadPrompt(
     system: [
       "你是专业的 Markdown + LaTeX 学术与技术写作审校助手。",
       "请仅检查 <target_paragraph> 内的错别字、明显语病、标点搭配错误、中英文混排笔误，或损坏的 LaTeX 语法（如命令拼写错误、括号未配对）。",
-      "严格保留作者文风与合法的数学公式，若无确切问题必须返回空数组。",
+      "严格保留作者文风与合法的数学公式；若无确切问题，无需展开长篇推敲，立即返回空数组 {\"issues\":[]}。",
       "只输出严格合法的 JSON（不要代码围栏、不要任何额外说明）：",
       '{"issues":[{"original":"段落内需替换的精确原文字段","replacement":"修复后的文本","reason":"简短审查原因(18字以内)","severity":"error|warning|suggestion"}]}'
     ].join("\n"),
@@ -882,6 +961,11 @@ function patchRejected400Body(body: Record<string, unknown>, errorDetail: string
     return true;
   }
 
+  if (/\bstream\b/i.test(errorDetail) && "stream" in body) {
+    delete body.stream;
+    return true;
+  }
+
   return false;
 }
 
@@ -1126,8 +1210,10 @@ async function sendJsonPost(
     });
   } catch (error) {
     const detail = getErrorMessage(error);
-    console.error(`AI completion request failed: ${detail}`);
-    throw new ApiError(502, `AI completion request failed (${detail}).`);
+    if (!signal?.aborted) {
+      console.error(`AI completion request failed: ${detail}`);
+    }
+    throw new ApiError(signal?.aborted ? 499 : 502, `AI completion request failed (${detail}).`);
   } finally {
     clearTimeout(timeout);
     signal?.removeEventListener("abort", onExternalAbort);
@@ -1308,7 +1394,7 @@ export async function completeAiInline(
     return { completion: "" };
   }
 
-  const prompt = buildAiCompletionPrompt(input);
+  const prompt = buildAiCompletionPrompt(input, settings.maxTokens);
   const content = await executeAiPrompt(
     configRoot,
     settings,
@@ -1321,9 +1407,436 @@ export async function completeAiInline(
     return { completion: "" };
   }
 
-  const rawCompletion = stripCodeFence(stripReasoningBlock(content)).trimEnd();
+  let rawCompletion = stripCodeFence(stripReasoningBlock(content)).trimEnd();
+  if (prompt.stopSequences) {
+    for (const seq of prompt.stopSequences) {
+      const idx = rawCompletion.indexOf(seq);
+      if (idx >= 0) {
+        rawCompletion = rawCompletion.slice(0, idx).trimEnd();
+      }
+    }
+  }
   const completion = trimCompletionBoundaryOverlap(rawCompletion, input.prefix, input.suffix);
   return { completion };
+}
+
+function sanitizeProgressiveCompletion(
+  accumulated: string,
+  prefix: string,
+  suffix: string,
+  stopSequences: readonly string[] | undefined,
+  finalPass: boolean
+): { text: string; hitStop: boolean } {
+  const withoutReasoning = stripReasoningBlock(accumulated);
+  if (!withoutReasoning) {
+    return { text: "", hitStop: false };
+  }
+
+  // Strip leading/trailing markdown code fences even before the closing fence arrives
+  let cleaned = withoutReasoning;
+  const trimmedStart = cleaned.trimStart();
+  if (trimmedStart.startsWith("```")) {
+    const firstNewline = trimmedStart.indexOf("\n");
+    if (firstNewline < 0) {
+      return { text: "", hitStop: false };
+    }
+    cleaned = trimmedStart.slice(firstNewline + 1);
+    cleaned = cleaned.replace(/\n?```\s*$/, "");
+  }
+
+  let hitStop = false;
+  if (stopSequences && stopSequences.length > 0) {
+    let earliest = -1;
+    for (const seq of stopSequences) {
+      if (!seq) continue;
+      const idx = cleaned.indexOf(seq);
+      if (idx >= 0 && (earliest < 0 || idx < earliest)) {
+        earliest = idx;
+      }
+    }
+    if (earliest >= 0) {
+      cleaned = cleaned.slice(0, earliest);
+      hitStop = true;
+    }
+  }
+
+  if (finalPass || hitStop) {
+    cleaned = cleaned.trimEnd();
+  }
+  const text = trimCompletionBoundaryOverlap(cleaned, prefix, suffix);
+  return { text, hitStop };
+}
+
+function extractSseChunkDelta(
+  format: UpstreamRequest["responseFormat"],
+  parsed: unknown
+): { delta: string; fullReplacement?: string } {
+  if (!isObject(parsed)) {
+    return { delta: "" };
+  }
+  switch (format) {
+    case "openai-chat": {
+      const choice = Array.isArray(parsed.choices) ? parsed.choices[0] : undefined;
+      if (!isObject(choice)) {
+        return { delta: "" };
+      }
+      if (isObject(choice.delta)) {
+        const content = choice.delta.content;
+        if (typeof content === "string") {
+          return { delta: content };
+        }
+        if (Array.isArray(content)) {
+          const joined = content
+            .map((part) =>
+              isObject(part) &&
+              part.type !== "reasoning" &&
+              part.type !== "thinking" &&
+              typeof part.text === "string"
+                ? part.text
+                : ""
+            )
+            .join("");
+          return { delta: joined };
+        }
+      }
+      return { delta: "" };
+    }
+    case "openai-completions": {
+      const choice = Array.isArray(parsed.choices) ? parsed.choices[0] : undefined;
+      if (isObject(choice) && typeof choice.text === "string") {
+        return { delta: choice.text };
+      }
+      return { delta: "" };
+    }
+    case "openai-responses": {
+      if (parsed.type === "response.output_text.delta" && typeof parsed.delta === "string") {
+        return { delta: parsed.delta };
+      }
+      if (parsed.type === "response.completed" && isObject(parsed.response)) {
+        const full = extractOpenAiResponsesContent(parsed.response);
+        if (full) {
+          return { delta: "", fullReplacement: full };
+        }
+      }
+      return { delta: "" };
+    }
+    case "anthropic": {
+      if (
+        parsed.type === "content_block_delta" &&
+        isObject(parsed.delta) &&
+        parsed.delta.type === "text_delta" &&
+        typeof parsed.delta.text === "string"
+      ) {
+        return { delta: parsed.delta.text };
+      }
+      return { delta: "" };
+    }
+    case "google-gemini": {
+      return { delta: extractGoogleGeminiContent(parsed) ?? "" };
+    }
+  }
+}
+
+function toStreamingUpstreamRequest(base: UpstreamRequest): UpstreamRequest {
+  if (base.responseFormat === "google-gemini") {
+    const streamUrl = base.url.includes(":generateContent")
+      ? base.url.replace(":generateContent", ":streamGenerateContent") +
+        (base.url.includes("?") ? "&alt=sse" : "?alt=sse")
+      : base.url;
+    return {
+      ...base,
+      url: streamUrl,
+      headers: { ...base.headers, Accept: "text/event-stream" }
+    };
+  }
+  return {
+    ...base,
+    headers: { ...base.headers, Accept: "text/event-stream" },
+    body: { ...base.body, stream: true }
+  };
+}
+
+export async function streamAiInlineCompletion(
+  configRoot: string,
+  input: AiInlineCompletionInput,
+  options?: {
+    workspaceRoot?: string;
+    signal?: AbortSignal;
+    onDelta?: (textSoFar: string) => void;
+  }
+): Promise<AiInlineCompletionResult> {
+  const settings = await resolveEffectiveSettings(configRoot);
+  validateReadySettings(settings);
+
+  if (!settings.inlineCompletion) {
+    return { completion: "" };
+  }
+
+  const prompt = buildAiCompletionPrompt(input, settings.maxTokens);
+  let lastEmitted = "";
+  const emitIfChanged = (candidate: string) => {
+    if (candidate && candidate !== lastEmitted) {
+      lastEmitted = candidate;
+      options?.onDelta?.(candidate);
+    }
+  };
+
+  if (settings.provider === "antigravity-acp") {
+    try {
+      const combinedPrompt = `${prompt.system}\n\n${prompt.user}\n\n重要：请直接返回结果内容本身，不要调用任何文件修改或终端工具。`;
+      const rawContent = await runAntigravityAcpPrompt({
+        command: settings.acpCommand,
+        args: settings.acpArgs,
+        cwd: options?.workspaceRoot ?? process.cwd(),
+        prompt: combinedPrompt,
+        model: settings.model,
+        thinkingLevel: settings.completionThinkingLevel,
+        timeoutMs: AI_COMPLETION_TIMEOUT_MS,
+        signal: options?.signal,
+        stopSequences: prompt.stopSequences,
+        onChunk: (_delta, accumulated) => {
+          const { text } = sanitizeProgressiveCompletion(
+            accumulated,
+            input.prefix,
+            input.suffix,
+            prompt.stopSequences,
+            false
+          );
+          emitIfChanged(text);
+        }
+      });
+      const { text: completion } = sanitizeProgressiveCompletion(
+        rawContent,
+        input.prefix,
+        input.suffix,
+        prompt.stopSequences,
+        true
+      );
+      emitIfChanged(completion);
+      return { completion };
+    } catch (error) {
+      const detail = getErrorMessage(error);
+      if (!options?.signal?.aborted) {
+        console.error(`AI ACP stream request failed: ${detail}`);
+      }
+      throw new ApiError(options?.signal?.aborted ? 499 : 502, `Antigravity 调用失败: ${detail}`);
+    }
+  }
+
+  let baseUpstream: UpstreamRequest;
+  let goContext:
+    | { subscriptionStatus?: OpenCodeSubscriptionStatus; orgName?: string }
+    | undefined;
+
+  if (settings.provider === "opencode-go") {
+    const credentials = await ensureValidOpenCodeGoCredentials(configRoot, {
+      signal: options?.signal
+    });
+    goContext = {
+      subscriptionStatus: credentials.subscriptionStatus,
+      orgName: credentials.orgName
+    };
+    if (!getOpenCodeGoModelSpec(settings.model)) {
+      await listOpenCodeGoModels(configRoot, { signal: options?.signal }).catch(() => undefined);
+    }
+    baseUpstream = buildOpenCodeGoUpstreamRequest(
+      settings,
+      prompt,
+      settings.completionThinkingLevel,
+      credentials
+    );
+  } else {
+    baseUpstream = buildStandardHttpUpstreamRequest(
+      settings,
+      prompt,
+      settings.completionThinkingLevel
+    );
+  }
+
+  let upstream = toStreamingUpstreamRequest(baseUpstream);
+  const streamAbort = new AbortController();
+  const forwardAbort = () => streamAbort.abort();
+  if (options?.signal) {
+    if (options.signal.aborted) {
+      streamAbort.abort();
+    } else {
+      options.signal.addEventListener("abort", forwardAbort, { once: true });
+    }
+  }
+
+  try {
+    let response = await sendJsonPost(
+      upstream.url,
+      upstream.headers,
+      upstream.body,
+      streamAbort.signal
+    );
+
+    if (response.status === 401 && settings.provider === "opencode-go") {
+      const refreshed = await ensureValidOpenCodeGoCredentials(configRoot, {
+        forceRefresh: true,
+        signal: streamAbort.signal
+      });
+      goContext = {
+        subscriptionStatus: refreshed.subscriptionStatus,
+        orgName: refreshed.orgName
+      };
+      upstream = toStreamingUpstreamRequest(
+        buildOpenCodeGoUpstreamRequest(
+          settings,
+          prompt,
+          settings.completionThinkingLevel,
+          refreshed
+        )
+      );
+      response = await sendJsonPost(
+        upstream.url,
+        upstream.headers,
+        upstream.body,
+        streamAbort.signal
+      );
+    }
+
+    if (response.status === 400) {
+      const firstExcerpt = (await response.text().catch(() => "")).slice(0, 800);
+      const clonedBody = { ...upstream.body };
+      if (patchRejected400Body(clonedBody, firstExcerpt)) {
+        upstream = { ...upstream, body: clonedBody };
+        response = await sendJsonPost(
+          upstream.url,
+          upstream.headers,
+          upstream.body,
+          streamAbort.signal
+        );
+      } else {
+        throw buildActionableUpstreamApiError(settings.provider, 400, firstExcerpt, goContext);
+      }
+    }
+
+    if (!response.ok) {
+      const excerpt = (await response.text().catch(() => "")).slice(0, 800);
+      throw buildActionableUpstreamApiError(
+        settings.provider,
+        response.status,
+        excerpt,
+        goContext
+      );
+    }
+
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (!contentType.includes("text/event-stream") || !response.body) {
+      const payload = await response.json();
+      let extracted: string | undefined;
+      switch (upstream.responseFormat) {
+        case "google-gemini":
+          extracted = extractGoogleGeminiContent(payload);
+          break;
+        case "anthropic":
+          extracted = extractAnthropicContent(payload);
+          break;
+        case "openai-completions":
+          extracted = extractOpenAiCompletionsContent(payload);
+          break;
+        case "openai-responses":
+          extracted = extractOpenAiResponsesContent(payload);
+          break;
+        case "openai-chat":
+          extracted = extractOpenAiChatContent(payload);
+          break;
+      }
+      const { text: completion } = sanitizeProgressiveCompletion(
+        extracted ?? "",
+        input.prefix,
+        input.suffix,
+        prompt.stopSequences,
+        true
+      );
+      emitIfChanged(completion);
+      return { completion };
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let lineBuffer = "";
+    let accumulated = "";
+
+    const processLine = (rawLine: string): boolean => {
+      const trimmed = rawLine.trim();
+      if (!trimmed.startsWith("data:")) {
+        return false;
+      }
+      const dataStr = trimmed.slice(5).trim();
+      if (!dataStr || dataStr === "[DONE]") {
+        return dataStr === "[DONE]";
+      }
+      try {
+        const parsed = JSON.parse(dataStr) as unknown;
+        const { delta, fullReplacement } = extractSseChunkDelta(upstream.responseFormat, parsed);
+        if (fullReplacement !== undefined && !accumulated) {
+          accumulated = fullReplacement;
+        } else if (delta) {
+          accumulated += delta;
+        } else {
+          return false;
+        }
+        const { text, hitStop } = sanitizeProgressiveCompletion(
+          accumulated,
+          input.prefix,
+          input.suffix,
+          prompt.stopSequences,
+          false
+        );
+        emitIfChanged(text);
+        return hitStop;
+      } catch {
+        return false;
+      }
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          break;
+        }
+        lineBuffer += decoder.decode(value, { stream: true });
+        let nlIdx = lineBuffer.indexOf("\n");
+        let shouldStop = false;
+        while (nlIdx >= 0) {
+          const line = lineBuffer.slice(0, nlIdx);
+          lineBuffer = lineBuffer.slice(nlIdx + 1);
+          if (processLine(line)) {
+            shouldStop = true;
+            break;
+          }
+          nlIdx = lineBuffer.indexOf("\n");
+        }
+        if (shouldStop) {
+          await reader.cancel().catch(() => undefined);
+          streamAbort.abort();
+          break;
+        }
+      }
+      lineBuffer += decoder.decode();
+      if (lineBuffer.trim()) {
+        processLine(lineBuffer);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    const { text: completion } = sanitizeProgressiveCompletion(
+      accumulated,
+      input.prefix,
+      input.suffix,
+      prompt.stopSequences,
+      true
+    );
+    emitIfChanged(completion);
+    return { completion };
+  } finally {
+    options?.signal?.removeEventListener("abort", forwardAbort);
+  }
 }
 
 function extractJsonObjectSubstring(raw: string): string {
@@ -1426,6 +1939,30 @@ export async function proofreadAiParagraph(
     return { issues: [] };
   }
 
+  const cacheKey = crypto
+    .createHash("sha1")
+    .update(
+      JSON.stringify([
+        settings.provider,
+        settings.baseUrl,
+        settings.model,
+        settings.proofreadThinkingLevel,
+        settings.proofreadContextChars,
+        input.paragraph,
+        (input.contextBefore ?? "").slice(-Math.max(0, settings.proofreadContextChars)),
+        (input.contextAfter ?? "").slice(0, Math.max(0, settings.proofreadContextChars))
+      ])
+    )
+    .digest("hex");
+
+  const cachedIssues = proofreadResultCache.get(cacheKey);
+  if (cachedIssues !== undefined) {
+    // Refresh LRU position
+    proofreadResultCache.delete(cacheKey);
+    proofreadResultCache.set(cacheKey, cachedIssues);
+    return { issues: cachedIssues.map((item) => ({ ...item })) };
+  }
+
   const prompt = buildAiProofreadPrompt(input, settings);
   const content = await executeAiPrompt(
     configRoot,
@@ -1438,8 +1975,17 @@ export async function proofreadAiParagraph(
     return { issues: [] };
   }
 
+  const issues = parseProofreadIssuesFromModelOutput(input.paragraph, content);
+  proofreadResultCache.set(cacheKey, issues);
+  if (proofreadResultCache.size > PROOFREAD_CACHE_LIMIT) {
+    const oldest = proofreadResultCache.keys().next().value;
+    if (oldest !== undefined) {
+      proofreadResultCache.delete(oldest);
+    }
+  }
+
   return {
-    issues: parseProofreadIssuesFromModelOutput(input.paragraph, content)
+    issues: issues.map((item) => ({ ...item }))
   };
 }
 

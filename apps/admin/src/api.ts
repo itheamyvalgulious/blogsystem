@@ -492,7 +492,7 @@ export const api = {
     });
   },
   requestAiInlineCompletion(
-    input: { prefix: string; suffix: string; language: "markdown" | "latex" },
+    input: { prefix: string; suffix: string; language: "markdown" | "latex"; singleLine?: boolean },
     options?: { signal?: AbortSignal }
   ) {
     return request<{ completion: string }>("/api/ai/completion", {
@@ -500,6 +500,105 @@ export const api = {
       body: JSON.stringify(input),
       signal: options?.signal
     });
+  },
+  async streamAiInlineCompletion(
+    input: { prefix: string; suffix: string; language: "markdown" | "latex"; singleLine?: boolean },
+    options?: { signal?: AbortSignal; onUpdate?: (text: string) => void }
+  ): Promise<{ completion: string }> {
+    const response = await fetch("/api/ai/completion/stream", {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream"
+      },
+      body: JSON.stringify(input),
+      signal: options?.signal
+    });
+
+    if (response.status === 404) {
+      return this.requestAiInlineCompletion(input, { signal: options?.signal });
+    }
+
+    if (!response.ok) {
+      const payload = (await response.json().catch(() => null)) as {
+        code?: string;
+        conflicts?: Array<{ path: string; title: string }>;
+        error?: string;
+        target?: string;
+        phase?: string;
+        status?: number;
+        detail?: string;
+      } | null;
+      throw new ApiRequestError(response.status, payload);
+    }
+
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (!contentType.includes("text/event-stream") || !response.body) {
+      const json = (await response.json()) as { completion: string };
+      if (json.completion) {
+        options?.onUpdate?.(json.completion);
+      }
+      return json;
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let latestText = "";
+    let finalCompletion: string | null = null;
+
+    const handleLine = (rawLine: string) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed.startsWith("data:")) {
+        return;
+      }
+      const dataStr = trimmed.slice(5).trim();
+      if (!dataStr) {
+        return;
+      }
+      const parsed = JSON.parse(dataStr) as {
+        text?: unknown;
+        done?: unknown;
+        completion?: unknown;
+        error?: unknown;
+      };
+      if (typeof parsed.error === "string" && parsed.error.length > 0) {
+        throw new Error(parsed.error);
+      }
+      if (typeof parsed.text === "string" && parsed.text.length > 0) {
+        latestText = parsed.text;
+        options?.onUpdate?.(parsed.text);
+      }
+      if (parsed.done === true && typeof parsed.completion === "string") {
+        finalCompletion = parsed.completion;
+      }
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        let nl = buffer.indexOf("\n");
+        while (nl >= 0) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          handleLine(line);
+          nl = buffer.indexOf("\n");
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim().length > 0) {
+        handleLine(buffer);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    return { completion: finalCompletion ?? latestText };
   },
   requestAiProofread(
     input: { paragraph: string; contextBefore?: string; contextAfter?: string },

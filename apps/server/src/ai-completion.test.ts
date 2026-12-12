@@ -25,6 +25,7 @@ import {
   proofreadAiParagraph,
   resolveAiCompletionStatus,
   saveAiCompletionConfig,
+  streamAiInlineCompletion,
   trimCompletionBoundaryOverlap
 } from "./ai-completion-service.js";
 import { createApp } from "./app.js";
@@ -1306,4 +1307,132 @@ test("parseProofreadIssuesFromModelOutput resolves exact offsets and filters hal
   assert.equal(parsed[0].replacement, "\\alpha");
   assert.equal(paragraph.slice(parsed[0].offsetFrom, parsed[0].offsetTo), "\\alpa");
   assert.equal(trimCompletionBoundaryOverlap("x + 1$", "$a = ", "$ text"), "x + 1");
+});
+
+test("SSE /api/ai/completion/stream streams progressive chunks, halts early on singleLine newline, persists all limit fields, and caches repeat proofreads", async () => {
+  const restoreEnv = clearAiCompletionEnv();
+  const { agent, configRoot } = await setupTempApp();
+
+  const saved = await saveAiCompletionConfig(
+    configRoot,
+    JSON.stringify({
+      enabled: true,
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-5-mini",
+      apiKey: "sk-stream",
+      provider: "openai",
+      maxTokens: 128,
+      proofreadMaxTokens: 384,
+      inlinePrefixChars: 640,
+      inlineSuffixChars: 160,
+      inlineDebounceMs: 120,
+      proofreadContextChars: 200,
+      proofreadMaxParagraphChars: 2800,
+      proofreadIdleDebounceMs: 1200,
+      proofreadExitDebounceMs: 180,
+      completionThinkingLevel: "none",
+      proofreadThinkingLevel: "low"
+    })
+  );
+  assert.equal(saved.value.inlineDebounceMs, 120);
+  assert.equal(saved.value.proofreadMaxTokens, 384);
+  assert.equal(saved.value.inlinePrefixChars, 640);
+
+  let proofreadFetchCalls = 0;
+  let streamBodyCaptured: Record<string, unknown> | null = null;
+
+  const restoreFetch = stubFetch(async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    const bodyStr = JSON.stringify(body);
+    if (bodyStr.includes("<target_paragraph>")) {
+      proofreadFetchCalls += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content:
+                  '{"issues":[{"original":"既使","replacement":"即使","reason":"错别字","severity":"error"}]}'
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
+    streamBodyCaptured = body;
+    const encoder = new TextEncoder();
+    const sseChunks = [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: "二元" } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: "正态分布" } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: "\n多余的第二行不应继续输出" } }] })}\n\n`,
+      "data: [DONE]\n\n"
+    ];
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const chunk of sseChunks) {
+          controller.enqueue(encoder.encode(chunk));
+        }
+        controller.close();
+      }
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { "Content-Type": "text/event-stream" }
+    });
+  });
+
+  try {
+    const deltas: string[] = [];
+    const directStream = await streamAiInlineCompletion(
+      configRoot,
+      {
+        prefix: "显然 $(X,Y)$ 服从",
+        suffix: "，即证。",
+        language: "markdown",
+        singleLine: true
+      },
+      {
+        onDelta: (t) => deltas.push(t)
+      }
+    );
+    assert.equal(directStream.completion, "二元正态分布");
+    assert.deepEqual(deltas, ["二元", "二元正态分布"]);
+    assert.ok(streamBodyCaptured);
+    assert.equal((streamBodyCaptured as Record<string, unknown>).stream, true);
+    assert.deepEqual((streamBodyCaptured as Record<string, unknown>).stop, ["\n"]);
+    assert.equal((streamBodyCaptured as Record<string, unknown>).max_completion_tokens, 64);
+
+    // Verify KV-cache-friendly prompt ordering (<suffix> precedes <prefix>)
+    const userMsg = ((streamBodyCaptured as { messages: Array<{ content: string }> }).messages[1]?.content) ?? "";
+    assert.ok(userMsg.indexOf("<suffix>") < userMsg.indexOf("<prefix>"));
+
+    // Verify HTTP SSE endpoint /api/ai/completion/stream
+    const sseRes = await agent
+      .post("/api/ai/completion/stream")
+      .send({
+        prefix: "显然 $(X,Y)$ 服从",
+        suffix: "，即证。",
+        language: "markdown",
+        singleLine: true
+      })
+      .expect(200);
+    assert.match(String(sseRes.headers["content-type"]), /text\/event-stream/);
+    assert.match(sseRes.text, /"done":true,"completion":"二元正态分布"/);
+
+    // Verify server-side proofread LRU cache serves repeat paragraph scan in 0 upstream calls
+    const p1 = await proofreadAiParagraph(configRoot, {
+      paragraph: "既使在有限样本下，该估计仍然无偏。"
+    });
+    const p2 = await proofreadAiParagraph(configRoot, {
+      paragraph: "既使在有限样本下，该估计仍然无偏。"
+    });
+    assert.equal(p1.issues.length, 1);
+    assert.equal(p2.issues.length, 1);
+    assert.equal(proofreadFetchCalls, 1);
+  } finally {
+    restoreFetch();
+    restoreEnv();
+  }
 });

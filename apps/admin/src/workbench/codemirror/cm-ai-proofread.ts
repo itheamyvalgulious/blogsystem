@@ -20,6 +20,7 @@ import type { AiProofreadIssue } from "../../api";
 import {
   getAiCompletionLimits,
   isAiAutoProofreadEnabled,
+  isAiInlineForegroundBusy,
   requestAiParagraphProofread
 } from "../../ai-inline-completion";
 import { hashText } from "../../utils";
@@ -627,6 +628,13 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
           onCmImeSettled(this.view, () => this.scheduleIdleScan());
           return;
         }
+        if (isAiInlineForegroundBusy()) {
+          this.idleTimer = setTimeout(() => {
+            this.idleTimer = null;
+            this.scheduleIdleScan();
+          }, 450);
+          return;
+        }
         const paragraphs = extractMarkdownParagraphs(this.view.state.doc.toString());
         const caret = this.view.state.selection.main.head;
         const target =
@@ -650,6 +658,13 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
         }
         if (isCmImeActive(this.view)) {
           onCmImeSettled(this.view, () => this.scheduleExitScan(paragraph));
+          return;
+        }
+        if (isAiInlineForegroundBusy()) {
+          this.exitTimer = setTimeout(() => {
+            this.exitTimer = null;
+            this.scheduleExitScan(paragraph);
+          }, 450);
           return;
         }
         // Re-extract against latest doc so offsets are completely fresh
