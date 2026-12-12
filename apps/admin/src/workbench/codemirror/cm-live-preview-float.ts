@@ -488,6 +488,7 @@ export function getCmLivePreviewFloatExtension(): Extension {
         // Report first: the decorations field rebuilds (mode in its salt)
         // and suppresses/restores the below widgets accordingly.
         reportLivePreviewFloatMode(this.view, next);
+        (this.view as unknown as { measure?: (flush?: boolean) => void }).measure?.(false);
         if (next) {
           this.scheduleLayout();
         } else {
@@ -718,6 +719,7 @@ export function getCmLivePreviewFloatExtension(): Extension {
         const currentBelowKeys = state.field(livePreviewBelowKeysField);
         if (belowKeys.size !== currentBelowKeys.size || [...belowKeys].some((key) => !currentBelowKeys.has(key))) {
           reportLivePreviewBelowKeys(this.view, belowKeys);
+          (this.view as unknown as { measure?: (flush?: boolean) => void }).measure?.(false);
         }
 
         // 4. Center-to-center anchors + anti-overlap.

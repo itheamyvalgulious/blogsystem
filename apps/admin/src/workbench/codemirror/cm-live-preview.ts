@@ -1224,9 +1224,11 @@ export function isLivePreviewRangeInZone(state: EditorState, range: LivePreviewR
 }
 
 /**
- * Keep an inline formula expanded while input continues to its right on the
- * same logical line. Replacing it during IME composition rebuilds the active
- * composition DOM and can make the browser commit over formula source.
+ * In reading mode, all inline formulas on any logical source line touched by
+ * the selection expand together; formulas on untouched source lines collapse
+ * into inline KaTeX widgets. Whole-line expansion avoids mixed source/preview
+ * states within a single line, keeps horizontal cursor motion within a line
+ * layout-invariant, and protects active IME TextNodes on the line.
  */
 export function isInlineMathFormulaInZone(
   state: EditorState,
@@ -1235,11 +1237,13 @@ export function isInlineMathFormulaInZone(
   if (getReadingMode() === "write") {
     return true;
   }
-  const head = state.selection.main.head;
-  return (
-    isInCursorRegion(formula.from - 1, formula.to + 1, head) ||
-    (head > formula.to && state.doc.lineAt(head).number === state.doc.lineAt(formula.to).number)
-  );
+  const line = state.doc.lineAt(formula.from);
+  for (const range of state.selection.ranges) {
+    if (range.from <= line.to && range.to >= line.from) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // --- Inline math band grouping (visual lines) ---------------------------------
@@ -1556,141 +1560,177 @@ export function shouldScheduleInlineMathMeasure(update: ViewUpdate): boolean {
  * formulas already produced bands that shift later formulas down — would otherwise
  * bake a false split into the tops map and lock it in.
  */
+interface InlineMathMeasureSnapshot {
+  doc: Text;
+  tops: ReadonlyMap<number, number>;
+  wrapEnds: ReadonlyMap<number, number>;
+}
+
+const NATURAL_FLOW_MEASURE_CLASS = "cm-lp-measuring-natural-flow";
+
 const inlineMathVisualMeasurePlugin = ViewPlugin.fromClass(
   class {
-    private dispatchTimer: ReturnType<typeof setTimeout> | null = null;
-    private measureTimer: ReturnType<typeof setTimeout> | null = null;
-    private pending: { tops: ReadonlyMap<number, number>; wrapEnds: ReadonlyMap<number, number> } | null = null;
+    private destroyed = false;
+    private microtaskQueued = false;
+    private applyingMeasure = false;
+    private pending: InlineMathMeasureSnapshot | null = null;
+    private readonly measureReq: {
+      key: string;
+      read: () => InlineMathMeasureSnapshot | null;
+      write: (measured: InlineMathMeasureSnapshot | null) => void;
+    };
 
     constructor(private readonly view: EditorView) {
+      this.measureReq = {
+        key: "cm-lp-inline-math-visual-measure",
+        read: () => this.readLayout(),
+        write: (measured) => {
+          if (measured === null) {
+            return;
+          }
+          this.pending = measured;
+          this.queueFlush();
+        }
+      };
       this.scheduleMeasure();
     }
 
     update(update: ViewUpdate) {
+      if (this.applyingMeasure) {
+        return;
+      }
       if (shouldScheduleInlineMathMeasure(update)) {
         this.scheduleMeasure();
       }
     }
 
     destroy() {
-      if (this.dispatchTimer) {
-        clearTimeout(this.dispatchTimer);
-        this.dispatchTimer = null;
-      }
-      if (this.measureTimer) {
-        clearTimeout(this.measureTimer);
-        this.measureTimer = null;
-      }
+      this.destroyed = true;
+      this.pending = null;
+      this.view.dom.classList.remove(NATURAL_FLOW_MEASURE_CLASS);
     }
 
     private scheduleMeasure(): void {
-      if (this.measureTimer) {
-        clearTimeout(this.measureTimer);
+      if (this.destroyed || !this.view.dom.isConnected) {
+        return;
       }
-      this.measureTimer = setTimeout(() => {
-        this.measureTimer = null;
-        this.measureNow();
-      }, 0);
+      if (isCmImeActive(this.view)) {
+        onCmImeSettled(this.view, () => this.scheduleMeasure());
+        return;
+      }
+      this.view.requestMeasure(this.measureReq);
     }
 
-    private measureNow(): void {
+    private readLayout(): InlineMathMeasureSnapshot | null {
       const view = this.view;
-      if (!view.dom.isConnected) {
+      if (this.destroyed || !view.dom.isConnected) {
+        return null;
+      }
+      if (isCmImeActive(view)) {
+        onCmImeSettled(view, () => this.scheduleMeasure());
+        return null;
+      }
+      const { state } = view;
+      const scan = getLivePreviewDocumentScan(state.doc);
+      const viewportFrom = Math.max(0, view.viewport.from - VISUAL_TOPS_BUFFER_CHARS);
+      const viewportTo = Math.min(state.doc.length, view.viewport.to + VISUAL_TOPS_BUFFER_CHARS);
+      const reading = getReadingMode() === "read";
+      const tops = new Map<number, number>();
+      const wrapEnds = new Map<number, number>();
+
+      // Measure pure natural soft-wrap geometry without mounted inline band
+      // widgets forcing premature mid-line breaks. Toggling the class on outer
+      // view.dom (outside view.contentDOM) triggers zero MutationObserver
+      // records inside CM's DOMObserver and restores synchronously before paint.
+      const hasMountedInlineBands = view.contentDOM.querySelector(".cm-line .cm-lp-inline-math-row") !== null;
+      if (hasMountedInlineBands) {
+        view.dom.classList.add(NATURAL_FLOW_MEASURE_CLASS);
+      }
+      try {
+        for (const range of scan.ranges) {
+          if (range.from > viewportTo) {
+            break; // ranges are sorted by `from`
+          }
+          if (range.to < viewportFrom) {
+            continue;
+          }
+          if (range.kind !== "inlineMath") {
+            continue;
+          }
+          for (const formula of range.formulas) {
+            if (reading && !isInlineMathFormulaInZone(state, formula)) {
+              continue;
+            }
+            const coords = view.coordsAtPos(formula.from, 1);
+            if (!coords) {
+              continue;
+            }
+            tops.set(formula.from, Math.round(coords.top));
+            const line = state.doc.lineAt(formula.from);
+            wrapEnds.set(
+              formula.from,
+              findVisualRowWrapEnd(
+                formula.from,
+                line.to,
+                coords.top,
+                (pos) => (pos >= line.to ? null : (view.coordsAtPos(pos, 1)?.top ?? null))
+              )
+            );
+          }
+        }
+      } finally {
+        if (hasMountedInlineBands) {
+          view.dom.classList.remove(NATURAL_FLOW_MEASURE_CLASS);
+        }
+      }
+      return { doc: state.doc, tops, wrapEnds };
+    }
+
+    private queueFlush(): void {
+      if (this.microtaskQueued || this.destroyed) {
+        return;
+      }
+      this.microtaskQueued = true;
+      queueMicrotask(() => {
+        this.microtaskQueued = false;
+        this.flushPending();
+      });
+    }
+
+    private flushPending(): void {
+      const view = this.view;
+      const next = this.pending;
+      if (this.destroyed || !view.dom.isConnected || next === null) {
         return;
       }
       if (isCmImeActive(view)) {
         onCmImeSettled(view, () => this.scheduleMeasure());
         return;
       }
-      view.requestMeasure({
-        read: () => {
-          const { state } = view;
-          const scan = getLivePreviewDocumentScan(state.doc);
-          const viewportFrom = Math.max(0, view.viewport.from - VISUAL_TOPS_BUFFER_CHARS);
-          const viewportTo = Math.min(state.doc.length, view.viewport.to + VISUAL_TOPS_BUFFER_CHARS);
-          const reading = getReadingMode() === "read";
-          const tops = new Map<number, number>();
-          const wrapEnds = new Map<number, number>();
-          for (const range of scan.ranges) {
-            if (range.from > viewportTo) {
-              break; // ranges are sorted by `from`
-            }
-            if (range.to < viewportFrom) {
-              continue;
-            }
-            if (range.kind !== "inlineMath") {
-              continue;
-            }
-            for (const formula of range.formulas) {
-              // In read mode an out-of-region formula is an inline KaTeX
-              // replacement — compact, not the source. Geometry measured on
-              // THAT layout is meaningless for banding (it produced the
-              // stale line-end anchor on first entry), so it is left out
-              // entirely: the builder hides the band until a measurement
-              // against the expanded source exists.
-              if (reading && !isInlineMathFormulaInZone(state, formula)) {
-                continue;
-              }
-              const coords = view.coordsAtPos(formula.from);
-              if (!coords) {
-                continue;
-              }
-              tops.set(formula.from, Math.round(coords.top));
-              // Wrap end of the formula's visual row: binary search the
-              // first position on a lower row (see findVisualRowWrapEnd).
-              // Domain starts at the formula START, not its end — a long
-              // formula may itself span the wrap. With the band anchored at
-              // the natural wrap end this measurement is a fixed point (the
-              // band's own row is skipped by the > tolerance comparison);
-              // with no band or a late (line-end) anchor every row in
-              // between is uncontaminated, so it self-corrects.
-              const line = state.doc.lineAt(formula.from);
-              wrapEnds.set(
-                formula.from,
-                findVisualRowWrapEnd(
-                  formula.from,
-                  line.to,
-                  coords.top,
-                  (pos) => view.coordsAtPos(pos)?.top ?? null
-                )
-              );
-            }
-          }
-          return { tops, wrapEnds };
-        },
-        write: (measured) => {
-          this.pending = measured;
-          this.deferDispatch();
-        }
-      });
-    }
-
-    private deferDispatch(): void {
-      if (this.dispatchTimer) {
+      this.pending = null;
+      if (next.doc !== view.state.doc) {
+        // Document mutated after measurement; discard stale offsets and measure current doc.
+        this.scheduleMeasure();
         return;
       }
-      this.dispatchTimer = setTimeout(() => {
-        this.dispatchTimer = null;
-        const view = this.view;
-        const next = this.pending;
-        if (!view.dom.isConnected || next === null) {
-          return;
-        }
-        if (isCmImeActive(view)) {
-          onCmImeSettled(view, () => this.deferDispatch());
-          return;
-        }
-        const mapEquals = (a: ReadonlyMap<number, number>, b: ReadonlyMap<number, number>) =>
-          a.size === b.size && [...a].every(([key, value]) => b.get(key) === value);
-        const currentTops = view.state.field(livePreviewInlineMathVisualTopsField);
-        const currentWrapEnds = view.state.field(livePreviewInlineMathWrapEndsField);
-        if (mapEquals(currentTops, next.tops) && mapEquals(currentWrapEnds, next.wrapEnds)) {
-          return;
-        }
+      const mapEquals = (a: ReadonlyMap<number, number>, b: ReadonlyMap<number, number>) =>
+        a.size === b.size && [...a].every(([key, value]) => b.get(key) === value);
+      const currentTops = view.state.field(livePreviewInlineMathVisualTopsField);
+      const currentWrapEnds = view.state.field(livePreviewInlineMathWrapEndsField);
+      if (mapEquals(currentTops, next.tops) && mapEquals(currentWrapEnds, next.wrapEnds)) {
+        return;
+      }
+      this.applyingMeasure = true;
+      try {
         view.dispatch({
           effects: [setInlineMathVisualTops.of(next.tops), setInlineMathWrapEnds.of(next.wrapEnds)]
         });
-      }, 0);
+      } finally {
+        this.applyingMeasure = false;
+      }
+      // Synchronously run newly mounted InlineMathRowWidget box-margin layout
+      // inside the same animation frame before the browser paints.
+      (view as unknown as { measure?: (flush?: boolean) => void }).measure?.(false);
     }
   }
 );
@@ -1993,7 +2033,14 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
     // row's end via the widget's coordsAt hook, exactly like a native wrap
     // boundary.
     const lastFormula = group.formulas[group.formulas.length - 1];
-    const wrapEnd = wrapEnds.get(lastFormula.from);
+    let wrapEnd: number | undefined;
+    for (let i = group.formulas.length - 1; i >= 0; i--) {
+      const candidateWrapEnd = wrapEnds.get(group.formulas[i].from);
+      if (candidateWrapEnd !== undefined) {
+        wrapEnd = candidateWrapEnd;
+        break;
+      }
+    }
     if (wrapEnd === undefined) {
       continue;
     }

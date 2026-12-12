@@ -110,6 +110,8 @@ export interface AcpPromptOptions {
   thinkingLevel?: AiThinkingLevel;
   timeoutMs?: number;
   signal?: AbortSignal;
+  stopSequences?: string[];
+  onChunk?: (delta: string, accumulated: string) => void;
 }
 
 interface JsonRpcRequest {
@@ -1150,7 +1152,11 @@ class ManagedAcpConnection {
         parseSessionConfigOptions(sessionPayload);
 
       if (sessionId) {
-        this.notify("session/close", { sessionId });
+        if (!this.warmSession) {
+          this.warmSession = { sessionId, cwd, sessionPayload };
+        } else {
+          this.notify("session/close", { sessionId });
+        }
       }
 
       const modelOption = findModelConfigOption(configOptions);
@@ -1217,6 +1223,60 @@ class ManagedAcpConnection {
     }
   }
 
+  private warmSession: { sessionId: string; cwd: string; sessionPayload: unknown } | null = null;
+  private warmingSessionPromise: Promise<void> | null = null;
+
+  private prewarmBareSession(cwd: string): void {
+    if (!this.isAlive || this.warmSession !== null || this.warmingSessionPromise !== null) {
+      return;
+    }
+    this.warmingSessionPromise = this.request("session/new", {
+      cwd,
+      mcpServers: []
+    })
+      .then((payload) => {
+        const sid =
+          isObject(payload) && typeof payload.sessionId === "string" ? payload.sessionId : "";
+        if (!sid) {
+          return;
+        }
+        if (!this.isAlive || this.warmSession !== null) {
+          this.notify("session/close", { sessionId: sid });
+          return;
+        }
+        this.warmSession = { sessionId: sid, cwd, sessionPayload: payload };
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.warmingSessionPromise = null;
+      });
+  }
+
+  private async acquireBareSession(cwd: string): Promise<{ sessionId: string; sessionPayload: unknown }> {
+    if (this.warmSession && this.warmSession.cwd === cwd) {
+      const warm = this.warmSession;
+      this.warmSession = null;
+      return { sessionId: warm.sessionId, sessionPayload: warm.sessionPayload };
+    }
+    if (this.warmingSessionPromise) {
+      await this.warmingSessionPromise;
+      if (this.warmSession && this.warmSession.cwd === cwd) {
+        const warm = this.warmSession;
+        this.warmSession = null;
+        return { sessionId: warm.sessionId, sessionPayload: warm.sessionPayload };
+      }
+    }
+    const sessionPayload = await this.request("session/new", {
+      cwd,
+      mcpServers: []
+    });
+    const sessionId =
+      isObject(sessionPayload) && typeof sessionPayload.sessionId === "string"
+        ? sessionPayload.sessionId
+        : "";
+    return { sessionId, sessionPayload };
+  }
+
   async runPrompt(options: {
     cwd: string;
     prompt: string;
@@ -1224,17 +1284,12 @@ class ManagedAcpConnection {
     thinkingLevel?: AiThinkingLevel;
     timeoutMs: number;
     signal?: AbortSignal;
+    stopSequences?: string[];
+    onChunk?: (delta: string, accumulated: string) => void;
   }): Promise<string> {
     await this.ensureInitialized();
 
-    const sessionPayload = await this.request("session/new", {
-      cwd: options.cwd,
-      mcpServers: []
-    });
-    const sessionId =
-      isObject(sessionPayload) && typeof sessionPayload.sessionId === "string"
-        ? sessionPayload.sessionId
-        : "";
+    const { sessionId, sessionPayload } = await this.acquireBareSession(options.cwd);
 
     if (!sessionId) {
       throw new AcpClientError("Antigravity ACP session/new did not return a valid sessionId.");
@@ -1244,22 +1299,28 @@ class ManagedAcpConnection {
     const modelOption = findModelConfigOption(configOptions);
     const thoughtOption = findThoughtLevelConfigOption(configOptions);
 
+    // Pipeline model + thinkingLevel configuration concurrently in a single IPC flight
+    const configPromises: Array<Promise<unknown>> = [];
     const trimmedModel = options.model?.trim();
     if (trimmedModel) {
       if (modelOption) {
         const resolvedModel = resolveModelChoiceValue(trimmedModel, modelOption.options);
         if (!modelOption.currentValue || modelOption.currentValue !== resolvedModel) {
-          await this.request("session/set_config_option", {
-            sessionId,
-            configId: modelOption.id,
-            value: resolvedModel
-          }).catch(() => undefined);
+          configPromises.push(
+            this.request("session/set_config_option", {
+              sessionId,
+              configId: modelOption.id,
+              value: resolvedModel
+            }).catch(() => undefined)
+          );
         }
       } else {
-        await this.request("session/set_model", {
-          sessionId,
-          modelId: trimmedModel
-        }).catch(() => undefined);
+        configPromises.push(
+          this.request("session/set_model", {
+            sessionId,
+            modelId: trimmedModel
+          }).catch(() => undefined)
+        );
       }
     }
 
@@ -1269,19 +1330,68 @@ class ManagedAcpConnection {
         thoughtOption.options
       );
       if (!thoughtOption.currentValue || thoughtOption.currentValue !== resolvedThought) {
-        await this.request("session/set_config_option", {
-          sessionId,
-          configId: thoughtOption.id,
-          value: resolvedThought
-        }).catch(() => undefined);
+        configPromises.push(
+          this.request("session/set_config_option", {
+            sessionId,
+            configId: thoughtOption.id,
+            value: resolvedThought
+          }).catch(() => undefined)
+        );
       }
     }
 
+    if (configPromises.length > 0) {
+      await Promise.all(configPromises);
+    }
+
     let streamedText = "";
+    let stoppedEarly = false;
+    let resolveStopEarly: (() => void) | null = null;
+    const stopEarlyPromise = new Promise<null>((resolve) => {
+      resolveStopEarly = () => resolve(null);
+    });
+
     this.sessionUpdateListeners.set(sessionId, (update) => {
+      if (stoppedEarly) {
+        return;
+      }
       const kind = update.sessionUpdate;
       if (kind === "agent_message_chunk") {
-        streamedText += extractChunkText(update.content ?? update);
+        const delta = extractChunkText(update.content ?? update);
+        if (!delta) {
+          return;
+        }
+        streamedText += delta;
+        if (options.stopSequences && options.stopSequences.length > 0) {
+          // Only match stopSequences in non-thinking visible output
+          const thinkClose = streamedText.lastIndexOf("</think>");
+          const visibleStart =
+            thinkClose >= 0
+              ? thinkClose + "</think>".length
+              : streamedText.trimStart().startsWith("<think>")
+                ? -1
+                : 0;
+          if (visibleStart >= 0) {
+            const visibleSlice = streamedText.slice(visibleStart);
+            let earliest = -1;
+            for (const seq of options.stopSequences) {
+              if (!seq) continue;
+              const idx = visibleSlice.indexOf(seq);
+              if (idx >= 0 && (earliest < 0 || idx < earliest)) {
+                earliest = idx;
+              }
+            }
+            if (earliest >= 0) {
+              stoppedEarly = true;
+              streamedText = streamedText.slice(0, visibleStart + earliest);
+              options.onChunk?.("", streamedText);
+              this.notify("session/cancel", { sessionId });
+              resolveStopEarly?.();
+              return;
+            }
+          }
+        }
+        options.onChunk?.(delta, streamedText);
       }
     });
 
@@ -1293,6 +1403,7 @@ class ManagedAcpConnection {
     if (options.signal) {
       if (options.signal.aborted) {
         this.sessionUpdateListeners.delete(sessionId);
+        this.notify("session/close", { sessionId });
         throw new AcpClientError("ACP request aborted.");
       }
       options.signal.addEventListener("abort", onAbort, { once: true });
@@ -1316,7 +1427,14 @@ class ManagedAcpConnection {
         }, options.timeoutMs);
       });
 
-      const finalResult = await Promise.race([promptPromise, timeoutPromise]);
+      const finalResult = await Promise.race([
+        promptPromise.catch((err) => {
+          if (stoppedEarly) return null;
+          throw err;
+        }),
+        stopEarlyPromise,
+        timeoutPromise
+      ]);
 
       if (!streamedText && isObject(finalResult)) {
         if (typeof finalResult.text === "string") {
@@ -1335,11 +1453,16 @@ class ManagedAcpConnection {
       }
       options.signal?.removeEventListener("abort", onAbort);
       this.sessionUpdateListeners.delete(sessionId);
+      if (this.isAlive && !options.signal?.aborted) {
+        this.prewarmBareSession(options.cwd);
+      }
     }
   }
 
   dispose(): void {
     this.closed = true;
+    this.warmSession = null;
+    this.warmingSessionPromise = null;
     try {
       this.proc.kill();
     } catch {
@@ -1804,7 +1927,9 @@ export async function runAntigravityAcpPrompt(options: AcpPromptOptions): Promis
       model: options.model,
       thinkingLevel: options.thinkingLevel,
       timeoutMs,
-      signal: options.signal
+      signal: options.signal,
+      stopSequences: options.stopSequences,
+      onChunk: options.onChunk
     });
   } catch (error) {
     const message = getErrorMessage(error);

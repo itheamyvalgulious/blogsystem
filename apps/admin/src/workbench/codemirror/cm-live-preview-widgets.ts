@@ -214,7 +214,8 @@ function inlineMathHtml(tex: string): string {
  */
 export function computeInlineMathFormulaLayout(
   boxes: Array<{ idealLeft: number; width: number }>,
-  gap = INLINE_MATH_GAP_PX
+  gap = INLINE_MATH_GAP_PX,
+  maxWidth?: number
 ): number[] {
   const lefts: number[] = [];
   let cursor = Number.NEGATIVE_INFINITY;
@@ -222,6 +223,29 @@ export function computeInlineMathFormulaLayout(
     const left = Math.max(box.idealLeft, cursor);
     lefts.push(left);
     cursor = left + box.width + gap;
+  }
+  if (maxWidth !== undefined && maxWidth > 0 && boxes.length > 0) {
+    const lastIdx = boxes.length - 1;
+    if (lefts[lastIdx] + boxes[lastIdx].width > maxWidth) {
+      let rightLimit = maxWidth;
+      for (let i = lastIdx; i >= 0; i--) {
+        const maxAllowedLeft = rightLimit - boxes[i].width;
+        if (lefts[i] > maxAllowedLeft) {
+          lefts[i] = maxAllowedLeft;
+        }
+        rightLimit = lefts[i] - gap;
+      }
+      const minFirstLeft = Math.min(0, boxes[0].idealLeft);
+      if (lefts[0] < minFirstLeft) {
+        let floorCursor = minFirstLeft;
+        for (let i = 0; i < boxes.length; i++) {
+          if (lefts[i] < floorCursor) {
+            lefts[i] = floorCursor;
+          }
+          floorCursor = lefts[i] + boxes[i].width + gap;
+        }
+      }
+    }
   }
   return lefts;
 }
@@ -450,7 +474,7 @@ export class InlineMathRowWidget extends WidgetType {
         return {
           rowLeft: row.getBoundingClientRect().left,
           rowWidth: row.clientWidth,
-          ideals: formulas.map((formula) => view.coordsAtPos(formula.from + 1)?.left ?? null),
+          ideals: formulas.map((formula) => view.coordsAtPos(formula.from, 1)?.left ?? null),
           widths: items.map((item) => item.offsetWidth)
         };
       },
@@ -470,7 +494,11 @@ export class InlineMathRowWidget extends WidgetType {
               : rawIdeal;
           return { idealLeft, width };
         });
-        const lefts = computeInlineMathFormulaLayout(boxes);
+        const lefts = computeInlineMathFormulaLayout(
+          boxes,
+          INLINE_MATH_GAP_PX,
+          measured.rowWidth > 0 ? measured.rowWidth : undefined
+        );
         // In-flow x alignment via margin-left (never affects row height):
         // walk the flow, setting each box's margin so its left edge lands on
         // its formula's x (lefts are monotonic with >= gap spacing by

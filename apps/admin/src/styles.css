@@ -958,14 +958,26 @@ a {
 .cm-lp-inline-math-row {
   display: inline-block;
   width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  contain: inline-size;
   vertical-align: top;
   position: relative;
   padding: 4px 0;
-  white-space: normal;
+  white-space: nowrap;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.cm-editor.cm-lp-measuring-natural-flow .cm-line .cm-lp-inline-math-row,
+.cm-editor.cm-lp-measuring-natural-flow .cm-line .cm-lp-inline-math-row + .cm-widgetBuffer,
+.cm-editor.cm-lp-measuring-natural-flow .cm-line .cm-widgetBuffer:has(+ .cm-lp-inline-math-row) {
+  display: none !important;
 }
 
 .cm-lp-inline-math {
   display: inline-block;
+  vertical-align: middle;
   color: var(--wb-foreground);
 }
 
