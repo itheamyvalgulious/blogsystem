@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, type Request, type Response } from "express";
 
 import {
   completeAiInline,
@@ -7,6 +7,7 @@ import {
   proofreadAiParagraph,
   resolveAiCompletionStatus,
   saveAiCompletionConfig,
+  streamAiInlineCompletion,
   testAiConnection,
   triggerAntigravityAcpLogin,
   triggerAntigravityAcpUpgrade
@@ -25,15 +26,39 @@ export interface AiCompletionRouterDeps {
   workspaceRoot?: string;
 }
 
+function bindClientAbortSignal(req: Request, res: Response): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const onAborted = () => controller.abort();
+  const onClose = () => {
+    if (!res.writableEnded) {
+      controller.abort();
+    }
+  };
+  req.on("aborted", onAborted);
+  res.on("close", onClose);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      req.off("aborted", onAborted);
+      res.off("close", onClose);
+    }
+  };
+}
+
 export function createAiCompletionRouter(deps: AiCompletionRouterDeps) {
   const router = Router();
 
   router.post("/api/ai/completion", async (req, res, next) => {
+    const { signal, cleanup } = bindClientAbortSignal(req, res);
     try {
-      const { prefix, suffix, language } = req.body as {
+      const { prefix, suffix, language, singleLine } = req.body as {
         prefix?: unknown;
         suffix?: unknown;
         language?: unknown;
+        singleLine?: unknown;
       };
 
       if (typeof prefix !== "string" || typeof suffix !== "string") {
@@ -46,19 +71,106 @@ export function createAiCompletionRouter(deps: AiCompletionRouterDeps) {
         return;
       }
 
-      res.json(
-        await completeAiInline(
-          deps.configRoot,
-          { prefix, suffix, language },
-          { workspaceRoot: deps.workspaceRoot }
-        )
+      if (singleLine !== undefined && typeof singleLine !== "boolean") {
+        res.status(400).json({ error: "singleLine must be a boolean when provided." });
+        return;
+      }
+
+      const result = await completeAiInline(
+        deps.configRoot,
+        { prefix, suffix, language, ...(singleLine !== undefined ? { singleLine } : {}) },
+        { workspaceRoot: deps.workspaceRoot, signal }
       );
+      if (!signal.aborted && !res.headersSent) {
+        res.json(result);
+      }
     } catch (error) {
+      if (signal.aborted) {
+        return;
+      }
       next(error);
+    } finally {
+      cleanup();
+    }
+  });
+
+  router.post("/api/ai/completion/stream", async (req, res, next) => {
+    const { signal, cleanup } = bindClientAbortSignal(req, res);
+    try {
+      const { prefix, suffix, language, singleLine } = req.body as {
+        prefix?: unknown;
+        suffix?: unknown;
+        language?: unknown;
+        singleLine?: unknown;
+      };
+
+      if (typeof prefix !== "string" || typeof suffix !== "string") {
+        res.status(400).json({ error: "prefix and suffix are required." });
+        return;
+      }
+
+      if (language !== "markdown" && language !== "latex") {
+        res.status(400).json({ error: 'language must be "markdown" or "latex".' });
+        return;
+      }
+
+      if (singleLine !== undefined && typeof singleLine !== "boolean") {
+        res.status(400).json({ error: "singleLine must be a boolean when provided." });
+        return;
+      }
+
+      res.status(200);
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("Connection", "keep-alive");
+      res.setHeader("X-Accel-Buffering", "no");
+      res.flushHeaders?.();
+
+      const writeEvent = (payload: unknown) => {
+        if (!signal.aborted && !res.writableEnded) {
+          res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        }
+      };
+
+      const { completion } = await streamAiInlineCompletion(
+        deps.configRoot,
+        { prefix, suffix, language, ...(singleLine !== undefined ? { singleLine } : {}) },
+        {
+          workspaceRoot: deps.workspaceRoot,
+          signal,
+          onDelta: (text) => {
+            writeEvent({ text });
+          }
+        }
+      );
+
+      writeEvent({ done: true, completion });
+      if (!res.writableEnded) {
+        res.end();
+      }
+    } catch (error) {
+      if (signal.aborted) {
+        if (!res.writableEnded) {
+          res.end();
+        }
+        return;
+      }
+      if (!res.headersSent) {
+        next(error);
+        return;
+      }
+      const message = error instanceof Error ? error.message : "AI stream failed.";
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ error: message, done: true, completion: "" })}\n\n`);
+        res.end();
+      }
+    } finally {
+      cleanup();
     }
   });
 
   router.post("/api/ai/proofread", async (req, res, next) => {
+    const { signal, cleanup } = bindClientAbortSignal(req, res);
     try {
       const { paragraph, contextBefore, contextAfter } = req.body as {
         paragraph?: unknown;
@@ -81,15 +193,21 @@ export function createAiCompletionRouter(deps: AiCompletionRouterDeps) {
         return;
       }
 
-      res.json(
-        await proofreadAiParagraph(
-          deps.configRoot,
-          { paragraph, contextBefore, contextAfter },
-          { workspaceRoot: deps.workspaceRoot }
-        )
+      const result = await proofreadAiParagraph(
+        deps.configRoot,
+        { paragraph, contextBefore, contextAfter },
+        { workspaceRoot: deps.workspaceRoot, signal }
       );
+      if (!signal.aborted && !res.headersSent) {
+        res.json(result);
+      }
     } catch (error) {
+      if (signal.aborted) {
+        return;
+      }
       next(error);
+    } finally {
+      cleanup();
     }
   });
 

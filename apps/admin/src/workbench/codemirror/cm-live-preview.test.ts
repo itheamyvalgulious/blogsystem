@@ -42,6 +42,7 @@ import {
   isInsideMathRange,
   intersectsMultiLineMathRange,
   livePreviewDecorationsField,
+  livePreviewInlineMathVisualTopsField,
   livePreviewInlineMathWrapEndsField,
   refreshLivePreview,
   reportLivePreviewFloatMode,
@@ -743,25 +744,29 @@ test("reading mode replaces constructs outside the cursor region, expands inside
   }
 });
 
-test("reading mode inline-replaces formulas outside the cursor region", () => {
+test("reading mode inline-replaces formulas outside the cursor line and expands the whole cursor line", () => {
   setReadingMode("read");
   try {
-    // Formula span [2,5]; cursor outside → inline (non-block) replacement.
+    // Line 1: "intro\n" ([0,5]), Line 2: "a $x$ b and $y$ c\n" (formulas [8,11] and [18,21]).
+    // Cursor on line 1 (outside line 2) → both inline formulas on line 2 are replaced.
     let state = EditorState.create({
-      doc: "a $x$ b\n",
+      doc: "intro\na $x$ b and $y$ c\n",
       selection: { anchor: 0 },
       extensions: [cmLivePreview]
     });
-    assert.deepEqual(replaceWidgetSpecs(state), [{ from: 2, to: 5, block: false }]);
+    assert.deepEqual(replaceWidgetSpecs(state), [
+      { from: 8, to: 11, block: false },
+      { from: 18, to: 21, block: false }
+    ]);
     assert.equal(blockWidgetSpecs(state).length, 0);
 
-    // Cursor into the formula → source stays; the band appears once the
-    // wrap end is measured (宁缺毋错 — nothing before that).
-    state = state.update({ selection: { anchor: 3 } }).state;
+    // Cursor anywhere on line 2 (even at line start offset 6, before both formulas)
+    // → ALL formulas on line 2 expand together; the band appears once measured.
+    state = state.update({ selection: { anchor: 6 } }).state;
     assert.equal(replaceWidgetSpecs(state).length, 0);
     assert.equal(inlineMathBandSpecs(state).length, 0);
-    state = state.update({ effects: setInlineMathWrapEnds.of(new Map([[2, 7]])) }).state;
-    assert.deepEqual(inlineMathBandSpecs(state), [{ from: 7, to: 7, side: 1 }]);
+    state = state.update({ effects: setInlineMathWrapEnds.of(new Map([[18, 23]])) }).state;
+    assert.deepEqual(inlineMathBandSpecs(state), [{ from: 23, to: 23, side: 1 }]);
   } finally {
     setReadingMode("read");
   }
@@ -1131,17 +1136,17 @@ test("shouldScheduleInlineMathMeasure covers selection-only and decoration updat
 test("first entry anchors at the measured wrap end; cycles are identical", () => {
   setReadingMode("read");
   try {
-    const doc = "a $x$ and $y$ end\n";
-    const wrapEnds = new Map([[10, 17]]);
-    // Out of region → replaced, no band.
+    const doc = "p\na $x$ and $y$ end\n";
+    const wrapEnds = new Map([[12, 19]]);
+    // Out of cursor line (line 1) → replaced, no band.
     let state = EditorState.create({ doc, selection: { anchor: 0 }, extensions: [cmLivePreview] });
     assert.equal(inlineMathBandSpecs(state).length, 0);
-    // First entry with the wrap end already measured → band straight at it.
+    // First entry onto line 2 with the wrap end already measured → band straight at it.
     const enter = (s: EditorState) =>
-      s.update({ selection: { anchor: 11 }, effects: setInlineMathWrapEnds.of(wrapEnds) }).state;
+      s.update({ selection: { anchor: 13 }, effects: setInlineMathWrapEnds.of(wrapEnds) }).state;
     const cycle1 = enter(state);
-    assert.deepEqual(inlineMathBandSpecs(cycle1), [{ from: 17, to: 17, side: 1 }]);
-    // Exit → replaced again; re-enter → pixel-identical spec (cycle consistency).
+    assert.deepEqual(inlineMathBandSpecs(cycle1), [{ from: 19, to: 19, side: 1 }]);
+    // Exit back to line 1 → replaced again; re-enter → pixel-identical spec (cycle consistency).
     state = cycle1.update({ selection: { anchor: 0 } }).state;
     assert.equal(inlineMathBandSpecs(state).length, 0);
     const cycle2 = enter(state);
@@ -1379,15 +1384,15 @@ test("math neutralization marks skip read-mode replaced ranges (KaTeX keeps its 
   setReadingMode("read");
   try {
     let state = EditorState.create({
-      doc: "a $x$ b\n",
+      doc: "p\na $x$ b\n",
       selection: { anchor: 0 },
       extensions: [cmLivePreview]
     });
-    // Head at 0 is outside the formula zone → replaced → no mark.
+    // Head at 0 (line 1) is outside line 2 → replaced → no mark.
     assert.deepEqual(mathMarkSpecs(state), []);
 
-    state = state.update({ selection: { anchor: 3 } }).state;
-    assert.deepEqual(mathMarkSpecs(state), [{ from: 2, to: 5 }]);
+    state = state.update({ selection: { anchor: 5 } }).state;
+    assert.deepEqual(mathMarkSpecs(state), [{ from: 4, to: 7 }]);
   } finally {
     setReadingMode("read");
   }
@@ -1503,7 +1508,7 @@ test("read-mode inline replace widget carries formula from+1 as jump target", ()
   setReadingMode("read");
   try {
     const state = EditorState.create({
-      doc: "a $x$ b\n",
+      doc: "p\na $x$ b\n",
       selection: { anchor: 0 },
       extensions: [cmLivePreview]
     });
@@ -1515,8 +1520,8 @@ test("read-mode inline replace widget carries formula from+1 as jump target", ()
           targets.push((decoration.spec.widget as { jumpTarget?: number | null }).jumpTarget ?? null);
         }
       });
-    // Formula [2,5] → jump target 3 (right after the opening `$`).
-    assert.deepEqual(targets, [3]);
+    // Formula [4,7] on line 2 → jump target 5 (right after the opening dollar).
+    assert.deepEqual(targets, [5]);
   } finally {
     setReadingMode("read");
   }
@@ -1749,35 +1754,168 @@ test("inline math row widget key changes when inner formula shifts within consta
   }
 });
 
-// --- Bug 3.1 regressions: mid-formula wrap anchors & IME composition safety ---
+// --- Multi-row soft-wrap interleaving & IME composition safety regressions ---
 
-test("resolveInlineMathBandAnchor never anchors inside a formula right after opening $", () => {
-  const doc = EditorState.create({ doc: "前缀文本 $x_1 + x_2$ 后续文本\n" }).doc;
-  // Formula spans [5, 16]; if a soft-wrap occurred right after opening `$` (pos 6),
-  // the band anchor MUST clamp to >= formulaTo (16) and never split `$` from `x_1 + x_2$`.
-  assert.deepEqual(resolveInlineMathBandAnchor(doc, 16, 6), { anchor: 16, side: -1 });
-
-  // Nor may a preceding formula's band split a second formula `$y_1 + y_2$` on the same line:
-  const twoDoc = EditorState.create({ doc: "a $x$ mid $y_1+y_2$ tail\n" }).doc;
-  assert.deepEqual(
-    resolveInlineMathBandAnchor(twoDoc, 5, 11, [
-      { from: 2, to: 5 },
-      { from: 10, to: 19 }
-    ]),
-    { anchor: 19, side: -1 }
-  );
+test("multi-row wrapped paragraph keeps each row band at its natural wrapEnd when formulas cross wrap boundaries", () => {
+  setReadingMode("write");
+  try {
+    // Formula 1: [6, 23] ("$a_1 + a_2 + a_3$"), soft-wraps mid-formula at 15.
+    // Formula 2: [30, 47] ("$b_1 + b_2 + b_3$"), soft-wraps mid-formula at 39.
+    const docText = "第一行文字 $a_1 + a_2 + a_3$ 第二行文字 $b_1 + b_2 + b_3$ 第三行结尾\n";
+    let state = EditorState.create({
+      doc: docText,
+      extensions: [cmLivePreview]
+    });
+    state = state.update({
+      effects: [
+        setInlineMathVisualTops.of(
+          new Map([
+            [6, 10],
+            [30, 68]
+          ])
+        ),
+        setInlineMathWrapEnds.of(
+          new Map([
+            [6, 15],
+            [30, 39]
+          ])
+        )
+      ]
+    }).state;
+    assert.deepEqual(inlineMathBandSpecs(state), [
+      { from: 15, to: 15, side: -1 },
+      { from: 39, to: 39, side: -1 }
+    ]);
+  } finally {
+    setReadingMode("read");
+  }
 });
 
-test("livePreviewDecorationsField clamps stale mid-formula wrapEnds outside the formula", () => {
+test("resolveInlineMathBandAnchor preserves wrapped row anchor when a trailing long formula wraps", () => {
+  // Formula spans [8, 31], followed only by spaces [31, 34].
+  const doc = EditorState.create({ doc: "前缀长文本内容 $x_1 + x_2 + x_3 + x_4$   \n" }).doc;
+  // When the formula started on row 1 and wrapped onto row 2 at offset 20 (< formulaTo 31),
+  // the band must anchor after row 1 (offset 20, side -1), not jump to formulaTo (31) on row 2.
+  assert.deepEqual(resolveInlineMathBandAnchor(doc, 31, 20), { anchor: 20, side: -1 });
+  // When unwrapped (measuredWrapEnd >= formulaTo), trailing-whitespace rule anchors at formulaTo (side 1).
+  assert.deepEqual(resolveInlineMathBandAnchor(doc, 31, 34), { anchor: 31, side: 1 });
+});
+
+test("resolveInlineMathBandAnchor snaps wrapEnd out of replaced ranges and reading mode expands whole cursor line", () => {
+  const doc = EditorState.create({ doc: "前缀 $a + b$ 中间长文本内容 $c_1 + c_2 + c_3$ 尾部\n" }).doc;
+  assert.deepEqual(resolveInlineMathBandAnchor(doc, 10, 25, [{ from: 19, to: 36 }]), {
+    anchor: 19,
+    side: -1
+  });
+
+  setReadingMode("read");
+  try {
+    // Line 1: "标题\n" ([0,2]), Line 2: "前缀 $a + b$ 中间 $c + d$ 尾部 $e + f$ 完\n"
+    const state = EditorState.create({
+      doc: "标题\n前缀 $a + b$ 中间 $c + d$ 尾部 $e + f$ 完\n",
+      selection: { anchor: 0 },
+      extensions: [cmLivePreview]
+    });
+    assert.equal(replaceWidgetSpecs(state).length, 3);
+
+    // At EVERY offset on line 2 (start, inside first formula, middle text, end),
+    // all 3 formulas on line 2 expand simultaneously with zero mixed state.
+    const line2 = state.doc.line(2);
+    for (let pos = line2.from; pos <= line2.to; pos++) {
+      const moved = state.update({ selection: { anchor: pos } }).state;
+      assert.equal(replaceWidgetSpecs(moved).length, 0, `expected 0 collapsed formulas at pos ${pos}`);
+    }
+  } finally {
+    setReadingMode("read");
+  }
+});
+
+test("group with a newly closed unmeasured trailing formula reuses the row's measured wrapEnd", () => {
   setReadingMode("write");
   try {
     let state = EditorState.create({
-      doc: "前缀 $x_1 + x_2$ 后缀\n",
+      doc: "$a$ and $b$ ok\n",
       extensions: [cmLivePreview]
     });
-    // Formula is [3, 14]; pass a wrapEnd of 4 (immediately after opening `$`).
-    state = state.update({ effects: setInlineMathWrapEnds.of(new Map([[3, 4]])) }).state;
-    assert.deepEqual(inlineMathBandSpecs(state), [{ from: 14, to: 14, side: -1 }]);
+    state = state.update({
+      effects: setInlineMathWrapEnds.of(new Map([[0, 14]]))
+    }).state;
+    assert.deepEqual(inlineMathBandSpecs(state), [{ from: 14, to: 14, side: 1 }]);
+  } finally {
+    setReadingMode("read");
+  }
+});
+
+test("computeInlineMathFormulaLayout compacts overflowing boxes leftward within maxWidth without overlap", () => {
+  assert.deepEqual(
+    computeInlineMathFormulaLayout(
+      [
+        { idealLeft: 40, width: 120 },
+        { idealLeft: 500, width: 260 },
+        { idealLeft: 740, width: 220 }
+      ],
+      16,
+      900
+    ),
+    [40, 404, 680]
+  );
+
+  assert.deepEqual(
+    computeInlineMathFormulaLayout(
+      [
+        { idealLeft: 20, width: 200 },
+        { idealLeft: 100, width: 200 }
+      ],
+      16,
+      300
+    ),
+    [0, 216]
+  );
+});
+
+test("livePreviewInlineMathVisualTopsField maps offsets on docChanged so multi-row bands stay split", () => {
+  setReadingMode("write");
+  try {
+    // Formula 1: [3, 6] ("$x$"), Formula 2: [14, 17] ("$y$"), line.to = 21.
+    let state = EditorState.create({
+      doc: "行一 $x$ 中间折行文本 $y$ 行二尾\n",
+      extensions: [cmLivePreview]
+    });
+    state = state.update({
+      effects: [
+        setInlineMathVisualTops.of(
+          new Map([
+            [3, 10],
+            [14, 68]
+          ])
+        ),
+        setInlineMathWrapEnds.of(
+          new Map([
+            [3, 12],
+            [14, 21]
+          ])
+        )
+      ]
+    }).state;
+    assert.deepEqual(inlineMathBandSpecs(state), [
+      { from: 12, to: 12, side: -1 },
+      { from: 21, to: 21, side: 1 }
+    ]);
+
+    // Insert 2 chars at line start: visualTops keys [3, 14] map to [5, 16],
+    // keeping the two visual rows split before the next async measurement pass.
+    state = state.update({ changes: { from: 0, insert: "新增" } }).state;
+    assert.deepEqual(
+      state.field(livePreviewInlineMathVisualTopsField),
+      new Map([
+        [5, 10],
+        [16, 68]
+      ])
+    );
+    assert.deepEqual(inlineMathBandSpecs(state), [
+      { from: 14, to: 14, side: -1 },
+      { from: 23, to: 23, side: 1 }
+    ]);
   } finally {
     setReadingMode("read");
   }

@@ -421,11 +421,16 @@ export const GO_FALLBACK_MODELS: readonly OpenCodeGoModelDescriptor[] = [
 const pendingGrantsByConfigRoot = new Map<string, OpenCodeGoPendingDeviceAuth>();
 const refreshInFlightByConfigRoot = new Map<string, Promise<OpenCodeGoSession>>();
 const liveModelRegistry = new Map<string, OpenCodeGoModelDescriptor>();
+const workbenchSessionCacheByPath = new Map<
+  string,
+  { mtimeMs: number; session: OpenCodeGoSession | null }
+>();
 
 export function resetOpenCodeGoPendingGrantsForTests(): void {
   pendingGrantsByConfigRoot.clear();
   refreshInFlightByConfigRoot.clear();
   liveModelRegistry.clear();
+  workbenchSessionCacheByPath.clear();
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -572,6 +577,11 @@ function getCandidateLocalCliAuthPaths(): string[] {
 async function readWorkbenchOAuthSession(configRoot: string): Promise<OpenCodeGoSession | null> {
   const filePath = getWorkbenchOAuthFilePath(configRoot);
   try {
+    const stat = await fs.stat(filePath);
+    const cached = workbenchSessionCacheByPath.get(filePath);
+    if (cached && cached.mtimeMs === stat.mtimeMs) {
+      return cached.session;
+    }
     const raw = await fs.readFile(filePath, "utf8");
     const parsed = JSON.parse(raw) as unknown;
     if (!isObject(parsed)) {
@@ -589,7 +599,7 @@ async function readWorkbenchOAuthSession(configRoot: string): Promise<OpenCodeGo
         ? subStatus
         : undefined;
 
-    return {
+    const loadedSession: OpenCodeGoSession = {
       server: stringField(parsed, "server") ?? resolveConsoleServer(),
       clientId: stringField(parsed, "clientId") ?? LEGACY_OPENCODE_CLIENT_ID,
       credentialType,
@@ -607,7 +617,10 @@ async function readWorkbenchOAuthSession(configRoot: string): Promise<OpenCodeGo
       ...(parseUsageSummary(parsed.usage) ? { usage: parseUsageSummary(parsed.usage) } : {}),
       source: "workbench"
     };
+    workbenchSessionCacheByPath.set(filePath, { mtimeMs: stat.mtimeMs, session: loadedSession });
+    return loadedSession;
   } catch {
+    workbenchSessionCacheByPath.delete(filePath);
     return null;
   }
 }
@@ -626,6 +639,12 @@ async function writeWorkbenchOAuthSession(
     encoding: "utf8",
     mode: 0o600
   });
+  const stat = await fs.stat(filePath).catch(() => null);
+  if (stat) {
+    workbenchSessionCacheByPath.set(filePath, { mtimeMs: stat.mtimeMs, session: persisted });
+  } else {
+    workbenchSessionCacheByPath.delete(filePath);
+  }
 }
 
 /**
@@ -1333,8 +1352,10 @@ export async function selectOpenCodeGoOrg(
 
 export async function logoutOpenCodeGo(configRoot: string): Promise<OpenCodeGoAuthStatus> {
   pendingGrantsByConfigRoot.delete(configRoot);
+  const filePath = getWorkbenchOAuthFilePath(configRoot);
+  workbenchSessionCacheByPath.delete(filePath);
   try {
-    await fs.unlink(getWorkbenchOAuthFilePath(configRoot));
+    await fs.unlink(filePath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
       throw error;

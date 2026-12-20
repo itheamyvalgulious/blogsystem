@@ -11,26 +11,30 @@ import {
   buildAiCompletionRequestInput,
   getAiCompletionLimits,
   isAiInlineCompletionEnabled,
-  requestAiCompletionText
+  noteAiInlineTypingActivity,
+  streamAiCompletionText
 } from "../../ai-inline-completion";
+import { getCachedMathPairs } from "../../markdown-math-scanner";
+import { getSnippetLanguageFromMathPairs } from "../../snippet-context";
 import { positionAt } from "./cm-handle";
 import { isCmImeActive, onCmImeSettled } from "./cm-ime-guard";
 
 /**
- * VS Code-style AI inline completion ("ghost text") for CodeMirror 6.
+ * VS Code Copilot-style low-latency AI inline completion ("ghost text") for CodeMirror 6.
  *
- * Capabilities:
- * - Debounced automatic trigger after typing/caret changes (320ms) plus an
- *   instant manual trigger command (`triggerAiGhostSuggestion`).
- * - Forward-typing prefix continuation: typing characters that match the start
- *   of the active ghost suggestion advances the ghost inline with zero network
- *   flicker; any non-matching edit or unrelated cursor move clears it.
- * - Multi-line preview indicator (`+N lines · Tab`) without altering CM6's
- *   vertical line height map.
- * - Per-view `AbortController` to cancel superseded upstream requests, and
- *   full IME composition guard so ghost dispatches never race Windows TSF.
+ * Low-latency mechanisms:
+ * 1. Client-side 64-entry prefix-overlap LRU cache (`AiInlineCompletionCache`):
+ *    forward typing or backspace/retyping hits in 0ms without network round-trips.
+ * 2. Speculative in-flight stream survival: forward typing on the same line
+ *    within 24 chars keeps an already-streaming request alive; if streamed chunks
+ *    match the newly typed delta, the remaining suffix renders immediately.
+ * 3. Adaptive cadence debounce & mid-word filter: fast trigger (~35% of base
+ *    debounce, floored at 45ms) after spaces, punctuation, math/LaTeX delimiters,
+ *    and newlines; skips mid-identifier triggers when a word character immediately
+ *    follows the caret.
+ * 4. Progressive SSE streaming: renders ghost text as soon as the first clean
+ *    token chunk arrives instead of waiting for full sequence completion.
  */
-
 
 export interface AiGhostSuggestion {
   from: number;
@@ -38,6 +42,147 @@ export interface AiGhostSuggestion {
 }
 
 export const setAiGhostSuggestion = StateEffect.define<AiGhostSuggestion | null>();
+
+interface CompletionCacheEntry {
+  language: "markdown" | "latex";
+  prevLinesTail: string;
+  linePrefix: string;
+  lineSuffix: string;
+  completion: string;
+}
+
+const PREV_LINES_TAIL_CHARS = 256;
+const MAX_FORWARD_OVERLAP_CHARS = 48;
+const MAX_SPECULATIVE_TYPING_CHARS = 24;
+
+export class AiInlineCompletionCache {
+  private readonly entries: CompletionCacheEntry[] = [];
+
+  constructor(private readonly maxEntries = 64) {}
+
+  get size(): number {
+    return this.entries.length;
+  }
+
+  clear(): void {
+    this.entries.length = 0;
+  }
+
+  store(
+    language: "markdown" | "latex",
+    prevLinesTail: string,
+    linePrefix: string,
+    lineSuffix: string,
+    completion: string
+  ): void {
+    if (!completion) {
+      return;
+    }
+    const existingIdx = this.entries.findIndex(
+      (item) =>
+        item.language === language &&
+        item.prevLinesTail === prevLinesTail &&
+        item.linePrefix === linePrefix &&
+        item.lineSuffix === lineSuffix
+    );
+    if (existingIdx >= 0) {
+      this.entries.splice(existingIdx, 1);
+    }
+    this.entries.unshift({
+      language,
+      prevLinesTail,
+      linePrefix,
+      lineSuffix,
+      completion
+    });
+    if (this.entries.length > this.maxEntries) {
+      this.entries.length = this.maxEntries;
+    }
+  }
+
+  lookup(
+    language: "markdown" | "latex",
+    prevLinesTail: string,
+    linePrefix: string,
+    lineSuffix: string
+  ): string | null {
+    for (let i = 0; i < this.entries.length; i += 1) {
+      const entry = this.entries[i];
+      if (
+        entry.language !== language ||
+        entry.prevLinesTail !== prevLinesTail ||
+        entry.lineSuffix !== lineSuffix
+      ) {
+        continue;
+      }
+      if (entry.linePrefix === linePrefix) {
+        this.promote(i);
+        return entry.completion;
+      }
+      if (
+        linePrefix.length > entry.linePrefix.length &&
+        linePrefix.length - entry.linePrefix.length <= MAX_FORWARD_OVERLAP_CHARS &&
+        linePrefix.startsWith(entry.linePrefix)
+      ) {
+        const typedDelta = linePrefix.slice(entry.linePrefix.length);
+        if (entry.completion.startsWith(typedDelta) && entry.completion.length > typedDelta.length) {
+          this.promote(i);
+          return entry.completion.slice(typedDelta.length);
+        }
+      }
+    }
+    return null;
+  }
+
+  private promote(index: number): void {
+    if (index <= 0) {
+      return;
+    }
+    const [picked] = this.entries.splice(index, 1);
+    this.entries.unshift(picked);
+  }
+}
+
+export const sharedInlineCompletionCache = new AiInlineCompletionCache(64);
+
+const WORD_CHAR_AFTER_CARET_RE = /^[\p{L}\p{N}_\\]/u;
+const FAST_BOUNDARY_BEFORE_CARET_RE = /[\s,.;:?!，。、；：？！)\]}>）】，$=+\-*&|]$/u;
+
+/**
+ * Mirrors VS Code Copilot's mid-token suppression: do not auto-trigger ghost
+ * text when the caret sits immediately before a word/identifier/LaTeX-command
+ * character (manual trigger `Alt+\` still overrides this).
+ */
+export function shouldSuppressAutoInlineTrigger(
+  linePrefix: string,
+  lineSuffix: string
+): boolean {
+  if (lineSuffix.length > 0 && WORD_CHAR_AFTER_CARET_RE.test(lineSuffix[0])) {
+    return true;
+  }
+  if (linePrefix.trim().length === 0 && lineSuffix.trim().length > 0) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Adaptive typing-cadence debounce: triggers fast right after natural phrase,
+ * punctuation, whitespace, math, or line boundaries while preserving the full
+ * configured debounce during mid-word bursts.
+ */
+export function computeAdaptiveInlineDebounceMs(
+  baseDebounceMs: number,
+  linePrefix: string
+): number {
+  if (baseDebounceMs <= 0) {
+    return 0;
+  }
+  if (linePrefix.length === 0 || FAST_BOUNDARY_BEFORE_CARET_RE.test(linePrefix)) {
+    return Math.min(baseDebounceMs, Math.max(45, Math.round(baseDebounceMs * 0.35)));
+  }
+  return baseDebounceMs;
+}
 
 function advanceSuggestionThroughTyping(
   current: AiGhostSuggestion,
@@ -147,20 +292,84 @@ const aiGhostDecorationField = StateField.define<DecorationSet>({
   provide: (field) => EditorView.decorations.from(field)
 });
 
-const aiGhostTimers = new WeakMap<EditorView, ReturnType<typeof setTimeout>>();
-const aiGhostAbortControllers = new WeakMap<EditorView, AbortController>();
+interface InFlightGhostRequest {
+  controller: AbortController;
+  lineNumber: number;
+  prevLinesTail: string;
+  baseLinePrefix: string;
+  lineSuffix: string;
+  language: "markdown" | "latex";
+}
 
-export function cancelAiGhostRequest(view: EditorView): void {
+interface CaretLineSignature {
+  head: number;
+  lineNumber: number;
+  prevLinesTail: string;
+  linePrefix: string;
+  lineSuffix: string;
+  language: "markdown" | "latex";
+}
+
+function extractCaretLineSignature(view: EditorView): CaretLineSignature | null {
+  const { state } = view;
+  const { main } = state.selection;
+  if (!main.empty) {
+    return null;
+  }
+  const head = main.head;
+  const line = state.doc.lineAt(head);
+  const pos = positionAt(state.doc, head);
+  const language = getSnippetLanguageFromMathPairs(
+    getCachedMathPairs(),
+    pos.lineNumber,
+    pos.column
+  );
+  return {
+    head,
+    lineNumber: line.number,
+    prevLinesTail: state.doc.sliceString(Math.max(0, line.from - PREV_LINES_TAIL_CHARS), line.from),
+    linePrefix: state.doc.sliceString(line.from, head),
+    lineSuffix: state.doc.sliceString(head, line.to),
+    language
+  };
+}
+
+function canInFlightSurviveForwardEdit(
+  inFlight: InFlightGhostRequest,
+  sig: CaretLineSignature
+): boolean {
+  return (
+    sig.lineNumber === inFlight.lineNumber &&
+    sig.language === inFlight.language &&
+    sig.prevLinesTail === inFlight.prevLinesTail &&
+    sig.lineSuffix === inFlight.lineSuffix &&
+    sig.linePrefix.startsWith(inFlight.baseLinePrefix) &&
+    sig.linePrefix.length - inFlight.baseLinePrefix.length <= MAX_SPECULATIVE_TYPING_CHARS
+  );
+}
+
+const aiGhostTimers = new WeakMap<EditorView, ReturnType<typeof setTimeout>>();
+const aiGhostInFlight = new WeakMap<EditorView, InFlightGhostRequest>();
+
+function clearAiGhostTimer(view: EditorView): void {
   const pendingTimer = aiGhostTimers.get(view);
   if (pendingTimer) {
     clearTimeout(pendingTimer);
     aiGhostTimers.delete(view);
   }
-  const controller = aiGhostAbortControllers.get(view);
-  if (controller) {
-    controller.abort();
-    aiGhostAbortControllers.delete(view);
+}
+
+function abortInFlightGhost(view: EditorView): void {
+  const inFlight = aiGhostInFlight.get(view);
+  if (inFlight) {
+    inFlight.controller.abort();
+    aiGhostInFlight.delete(view);
   }
+}
+
+export function cancelAiGhostRequest(view: EditorView): void {
+  clearAiGhostTimer(view);
+  abortInFlightGhost(view);
 }
 
 async function requestAiGhost(view: EditorView, force = false): Promise<void> {
@@ -174,25 +383,38 @@ async function requestAiGhost(view: EditorView, force = false): Promise<void> {
     return;
   }
 
-  const state = view.state;
-  const { main } = state.selection;
-  if (!main.empty) {
+  const sig = extractCaretLineSignature(view);
+  if (!sig) {
     return;
   }
 
-  // If a forward-continued ghost suggestion is already displayed at the caret,
-  // avoid redundant network chatter unless manually forced.
-  const existing = state.field(aiGhostSuggestionField, false);
-  if (!force && existing && existing.from === main.head && existing.text.length > 0) {
+  const existing = view.state.field(aiGhostSuggestionField, false);
+  if (!force && existing && existing.from === sig.head && existing.text.length > 0) {
     return;
   }
 
-  const doc = state.doc;
-  const head = main.head;
-  const position = positionAt(doc, head);
+  if (!force && shouldSuppressAutoInlineTrigger(sig.linePrefix, sig.lineSuffix)) {
+    return;
+  }
+
+  if (!force) {
+    const cached = sharedInlineCompletionCache.lookup(
+      sig.language,
+      sig.prevLinesTail,
+      sig.linePrefix,
+      sig.lineSuffix
+    );
+    if (cached) {
+      view.dispatch({ effects: setAiGhostSuggestion.of({ from: sig.head, text: cached }) });
+      return;
+    }
+  }
+
+  const fullText = view.state.doc.toString();
+  const position = positionAt(view.state.doc, sig.head);
   const input = buildAiCompletionRequestInput(
-    doc.toString(),
-    head,
+    fullText,
+    sig.head,
     position.lineNumber,
     position.column
   );
@@ -200,45 +422,178 @@ async function requestAiGhost(view: EditorView, force = false): Promise<void> {
     return;
   }
 
+  // Starting a fresh request supersedes any older speculative stream
+  abortInFlightGhost(view);
   const controller = new AbortController();
-  aiGhostAbortControllers.set(view, controller);
+  const inFlightRecord: InFlightGhostRequest = {
+    controller,
+    lineNumber: sig.lineNumber,
+    prevLinesTail: sig.prevLinesTail,
+    baseLinePrefix: sig.linePrefix,
+    lineSuffix: sig.lineSuffix,
+    language: sig.language
+  };
+  aiGhostInFlight.set(view, inFlightRecord);
 
-  const completion = await requestAiCompletionText(input, controller.signal);
-  if (aiGhostAbortControllers.get(view) === controller) {
-    aiGhostAbortControllers.delete(view);
+  const tryApplyCandidate = (candidateText: string, isFinal: boolean): void => {
+    if (!candidateText || controller.signal.aborted || !view.dom.isConnected) {
+      return;
+    }
+    if (isCmImeActive(view)) {
+      return;
+    }
+    const liveSig = extractCaretLineSignature(view);
+    if (!liveSig || !canInFlightSurviveForwardEdit(inFlightRecord, liveSig)) {
+      controller.abort();
+      return;
+    }
+    const typedDelta = liveSig.linePrefix.slice(inFlightRecord.baseLinePrefix.length);
+    if (typedDelta.length > 0) {
+      if (candidateText.length <= typedDelta.length) {
+        if (!typedDelta.startsWith(candidateText)) {
+          controller.abort();
+        }
+        return;
+      }
+      if (!candidateText.startsWith(typedDelta)) {
+        controller.abort();
+        return;
+      }
+    }
+    const remaining = candidateText.slice(typedDelta.length);
+    if (!remaining) {
+      return;
+    }
+    if (!isFinal && remaining.length < 2 && !/\s/.test(remaining)) {
+      return;
+    }
+    // Surviving speculative stream matched the user's forward typing: suppress redundant timer!
+    if (typedDelta.length > 0) {
+      clearAiGhostTimer(view);
+    }
+    const curGhost = view.state.field(aiGhostSuggestionField, false);
+    if (curGhost && curGhost.from === liveSig.head && curGhost.text === remaining) {
+      return;
+    }
+    view.dispatch({
+      effects: setAiGhostSuggestion.of({ from: liveSig.head, text: remaining })
+    });
+  };
+
+  const completion = await streamAiCompletionText(input, {
+    signal: controller.signal,
+    onUpdate: (partialText) => {
+      tryApplyCandidate(partialText, false);
+    }
+  });
+
+  if (aiGhostInFlight.get(view) === inFlightRecord) {
+    aiGhostInFlight.delete(view);
   }
-  if (!completion || controller.signal.aborted || !view.dom.isConnected) {
+  if (!completion) {
     return;
   }
-  if (isCmImeActive(view)) {
-    return;
-  }
-  if (view.state.doc !== doc || view.state.selection.main.head !== head) {
-    return;
-  }
-  view.dispatch({ effects: setAiGhostSuggestion.of({ from: head, text: completion }) });
+
+  sharedInlineCompletionCache.store(
+    inFlightRecord.language,
+    inFlightRecord.prevLinesTail,
+    inFlightRecord.baseLinePrefix,
+    inFlightRecord.lineSuffix,
+    completion
+  );
+
+  tryApplyCandidate(completion, true);
 }
 
 const aiGhostRequestListener = EditorView.updateListener.of((update) => {
   if (!update.docChanged && !update.selectionSet) {
     return;
   }
-  cancelAiGhostRequest(update.view);
+  // Ignore our own ghost effect transactions
+  if (
+    !update.docChanged &&
+    !update.selectionSet &&
+    update.transactions.every((tr) => tr.effects.some((e) => e.is(setAiGhostSuggestion)))
+  ) {
+    return;
+  }
+
+  clearAiGhostTimer(update.view);
 
   if (
     isCmImeActive(update.view) ||
     update.transactions.some((tr) => tr.isUserEvent("input.type.compose"))
   ) {
+    abortInFlightGhost(update.view);
     return;
   }
 
-  // Only auto-trigger after actual document edits (like VS Code inlineSuggest),
-  // not when merely clicking around to read paragraphs.
   if (!update.docChanged) {
+    // Pure cursor movement off the in-flight anchor cancels any active stream
+    abortInFlightGhost(update.view);
+    return;
+  }
+
+  // Skip re-triggering right on the transaction that accepted a ghost suggestion
+  if (update.transactions.some((tr) => tr.isUserEvent("input.complete"))) {
+    abortInFlightGhost(update.view);
+    return;
+  }
+
+  noteAiInlineTypingActivity();
+
+  const sig = extractCaretLineSignature(update.view);
+  const currentInFlight = aiGhostInFlight.get(update.view);
+  if (currentInFlight && (!sig || !canInFlightSurviveForwardEdit(currentInFlight, sig))) {
+    abortInFlightGhost(update.view);
+  }
+
+  if (!sig || !isAiInlineCompletionEnabled()) {
+    return;
+  }
+
+  // If an existing ghost suggestion already advanced cleanly via forward-typing, no work needed
+  const activeGhost = update.state.field(aiGhostSuggestionField, false);
+  if (activeGhost && activeGhost.from === sig.head && activeGhost.text.length > 0) {
+    return;
+  }
+
+  if (shouldSuppressAutoInlineTrigger(sig.linePrefix, sig.lineSuffix)) {
+    return;
+  }
+
+  // Instant 0ms client-side LRU prefix-overlap cache check (deferred via microtask out of update cycle)
+  const cachedHit = sharedInlineCompletionCache.lookup(
+    sig.language,
+    sig.prevLinesTail,
+    sig.linePrefix,
+    sig.lineSuffix
+  );
+  if (cachedHit) {
+    const expectedDoc = update.state.doc;
+    const expectedHead = sig.head;
+    queueMicrotask(() => {
+      if (
+        !update.view.dom.isConnected ||
+        isCmImeActive(update.view) ||
+        update.view.state.doc !== expectedDoc ||
+        update.view.state.selection.main.head !== expectedHead
+      ) {
+        return;
+      }
+      update.view.dispatch({
+        effects: setAiGhostSuggestion.of({ from: expectedHead, text: cachedHit })
+      });
+    });
     return;
   }
 
   const state = update.state;
+  const delayMs = computeAdaptiveInlineDebounceMs(
+    getAiCompletionLimits().inlineDebounceMs,
+    sig.linePrefix
+  );
+
   aiGhostTimers.set(
     update.view,
     setTimeout(() => {
@@ -251,7 +606,7 @@ const aiGhostRequestListener = EditorView.updateListener.of((update) => {
         return;
       }
       void requestAiGhost(update.view);
-    }, getAiCompletionLimits().inlineDebounceMs)
+    }, delayMs)
   );
 });
 

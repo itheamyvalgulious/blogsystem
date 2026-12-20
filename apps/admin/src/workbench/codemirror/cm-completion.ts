@@ -24,6 +24,7 @@ import {
   getProjectTaskNoteSuggestions
 } from "../project-task-utils";
 import { getWorkbenchCompletionContext } from "./cm-context";
+import { isCmImeActive } from "./cm-ime-guard";
 import { insertCmSnippet } from "./cm-snippets";
 import { cmMathContextExtension, getCmMathLanguageAt } from "./cm-math-context";
 
@@ -111,7 +112,7 @@ export function buildSnippetCompletionOptions(matches: SnippetCompletionMatch[])
       // IME safety: never dispatch a document change while a composition is
       // active — it corrupts CodeMirror's composition tracking (the reported
       // "$ disappears" corruption when an IME commit races the panel).
-      if (view.compositionStarted) {
+      if (view.compositionStarted || isCmImeActive(view)) {
         closeCompletion(view);
         return;
       }
@@ -171,7 +172,7 @@ export function workbenchCompletionSource(context: CompletionContext): Completio
   // transient (pinyin/pre-commit), results would be stale the moment the
   // candidate commits, and the panel churns mid-composition. The commit's
   // own input transactions re-trigger the query (activateOnTyping).
-  if (context.view?.compositionStarted) {
+  if (context.view?.compositionStarted || (context.view && isCmImeActive(context.view))) {
     return null;
   }
 
